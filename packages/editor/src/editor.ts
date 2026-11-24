@@ -1,6 +1,7 @@
 // The editing view: iframe display, structure guard, IME, undo/redo, change list, search and post-save resync.
 // All side effects on the iframe live here; the decisions are made by the pure modules it imports.
 import {
+  contentLines,
   normalizeEditedValue,
   prepareSave as coreSave,
   type MendDocument,
@@ -1249,7 +1250,9 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
       flush()
       const old = mend
       // 1. The DOM takes the values the new source decodes to (U+00A0 rule), unless the user typed meanwhile.
-      for (const [id, expected] of result.expectedValues) {
+      for (const [id, content] of result.expectedValues) {
+        const expected = contentLines(content)
+        if (!expected) continue
         const lines = linesOfRecord(id)
         const current = lines.map(textValue)
         if (!sameLines(prepared.values.get(id), current) || sameLines(expected, current)) continue

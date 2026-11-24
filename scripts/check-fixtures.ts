@@ -45,6 +45,14 @@ const checks: Readonly<Record<string, readonly Check[]>> = {
     ...common,
     ['contains nested inline elements', includesAll('<strong>', '<a ', '<code>')],
   ],
+  'inline-format.html': [
+    ...common,
+    ['uses LF only', (_b, t) => !t.includes('\r')],
+    [
+      'contains existing inline elements, attributes and an unclosed <b>',
+      includesAll('<strong class="hl"', '<em>', '<code>', '<a href="#top">', '<b>太字</p>', '<br />'),
+    ],
+  ],
   'scripts.html': [
     ...common,
     [

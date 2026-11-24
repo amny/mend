@@ -168,10 +168,19 @@ export function lineEndingAt(source: string, record: TextRecord): string {
   return '\n'
 }
 
-/** A new <br>: `marker` stands for it in the value while encoding, `markup` is what is written (e.g. "<br>"). */
-interface LineBreak {
-  readonly marker: string
-  readonly markup: string
+/**
+ * New markup inside the text (a <br>, a tag of a new inline element): each marker code point stands for its markup in
+ * the value while encoding and is written as the markup (e.g. "<br>", "<strong>").
+ */
+export type Markers = ReadonlyMap<string, string>
+
+/** Splits `s` at every occurrence of any of the markup strings. */
+function splitAtMarkup(s: string, markups: readonly string[]): string[] {
+  if (markups.length === 0) return [s]
+  const escaped = [...markups]
+    .sort((x, y) => y.length - x.length)
+    .map((m) => m.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+  return s.split(new RegExp(escaped.join('|')))
 }
 
 function encodeChar(
@@ -180,9 +189,10 @@ function encodeChar(
   value: string,
   preformatted: boolean,
   lineEnding: string,
-  lineBreak: LineBreak | undefined,
+  markers: Markers | undefined,
 ): string {
-  if (lineBreak && ch === lineBreak.marker) return lineBreak.markup
+  const markup = markers?.get(ch)
+  if (markup !== undefined) return markup
   if (ch === '\n') return lineEnding
   if (ch === '&') return '&amp;'
   if (ch === '<') return '&lt;'
@@ -202,7 +212,7 @@ function renderPiece(
   value: string,
   preformatted: boolean,
   lineEnding: string,
-  lineBreak: LineBreak | undefined,
+  markers: Markers | undefined,
 ): string {
   if (piece.kind === 'orig') {
     return source.slice(srcOf(record, piece.domStart), srcOf(record, piece.domEnd))
@@ -214,24 +224,20 @@ function renderPiece(
       const valueIndex = piece.valueStart >= 0 ? piece.valueStart + offset : -1
       offset += cp.length
       if (i === 0 && piece.escapeFirst) return numericReference(cp)
-      return encodeChar(cp, valueIndex, value, preformatted, lineEnding, lineBreak)
+      return encodeChar(cp, valueIndex, value, preformatted, lineEnding, markers)
     })
     .join('')
 }
 
 /**
  * Would `left` + `right` decode differently from decoding them apart (a reference or tag forming across the join)?
- * A new <br> ends a text node, so only the text between the nearest <br>s on both sides can join.
+ * New markup ends a text node, so only the text between the nearest new markup on both sides can join.
  */
-function joinHazard(left: string, right: string, lineBreak: LineBreak | undefined): boolean {
-  if (lineBreak) {
-    const cut = left.lastIndexOf(lineBreak.markup)
-    const next = right.indexOf(lineBreak.markup)
-    return joinHazard(
-      cut < 0 ? left : left.slice(cut + lineBreak.markup.length),
-      next < 0 ? right : right.slice(0, next),
-      undefined,
-    )
+function joinHazard(left: string, right: string, markups: readonly string[]): boolean {
+  if (markups.length > 0) {
+    const leftParts = splitAtMarkup(left, markups)
+    const rightParts = splitAtMarkup(right, markups)
+    return joinHazard(leftParts[leftParts.length - 1] ?? '', rightParts[0] ?? '', [])
   }
   if (right === '') return false
   const idx = Math.max(left.lastIndexOf('&'), left.lastIndexOf('<'))
@@ -252,7 +258,7 @@ export function encodeEdit(
   record: TextRecord,
   value: string,
   preformattedHint: boolean,
-  lineBreak?: LineBreak,
+  markers?: Markers,
 ): EncodeResult {
   if (value === record.value) return { patch: null, expectedValue: value }
   if (record.status !== 'editable') {
@@ -262,6 +268,7 @@ export function encodeEdit(
   }
   const preformatted = preformattedHint || record.preformatted
   const original = record.value
+  const markups = markers ? [...new Set(markers.values())] : []
 
   // 1. Outer changed range, snapped to token / code point boundaries.
   const a = snapDown(record, commonPrefix(original, value))
@@ -276,7 +283,7 @@ export function encodeEdit(
   const prefixSrc = source.slice(record.start, srcOf(record, a))
   const lineEnding = lineEndingAt(source, record)
   const render = (ps: readonly Piece[]): string[] =>
-    ps.map((p) => renderPiece(p, record, source, value, preformatted, lineEnding, lineBreak))
+    ps.map((p) => renderPiece(p, record, source, value, preformatted, lineEnding, markers))
 
   /** Escapes the first code point at join i (0 = before pieces[0]; pieces.length = before the suffix). Returns false if impossible. */
   const escapeAt = (i: number): boolean => {
@@ -292,7 +299,10 @@ export function encodeEdit(
       return true
     }
     if (piece.kind === 'new') {
-      if (piece.escapeFirst) return false
+      // A marker stands for markup and cannot be written as a reference.
+      if (piece.escapeFirst || markers?.has(String.fromCodePoint(piece.text.codePointAt(0) ?? 0))) {
+        return false
+      }
       pieces = pieces.map((p, k) => (k === i ? { ...piece, escapeFirst: true } : p))
       return true
     }
@@ -317,7 +327,7 @@ export function encodeEdit(
     for (let i = 0; i < parts.length; i++) {
       const right = parts.slice(i).join('')
       const droppedNewline = record.leadingNewlineDropped && left === '' && startsWithNewline(right)
-      if ((droppedNewline || joinHazard(left, right, lineBreak)) && escapeAt(i)) {
+      if ((droppedNewline || joinHazard(left, right, markups)) && escapeAt(i)) {
         fixed = true
         break
       }
@@ -345,9 +355,11 @@ export function encodeEdit(
     text: render(pieces).join(''),
   }
   const nodeSource = prefixSrc + patch.text + source.slice(patch.end, record.end)
-  // With new <br>s, every part between them is its own text node and must decode to its line.
-  const parts = lineBreak ? nodeSource.split(lineBreak.markup) : [nodeSource]
-  const expectedParts = lineBreak ? fullExpected.split(lineBreak.marker) : [fullExpected]
+  // With new markup, every part between two pieces of it is its own text node and must decode to its text.
+  const parts = splitAtMarkup(nodeSource, markups)
+  const expectedParts = markers
+    ? fullExpected.split(new RegExp(`[${[...markers.keys()].join('')}]`, 'u'))
+    : [fullExpected]
   const decodesCorrectly =
     parts.length === expectedParts.length &&
     parts.every((part, i) => {
@@ -368,44 +380,6 @@ export function encodeEdit(
 /** "<br>" unless the source already writes line breaks another way ("<br/>", "<br />", "<BR>"): then that. */
 export function lineBreakMarkup(source: string): string {
   return /<br\s*\/?>/i.exec(source)?.[0] ?? '<br>'
-}
-
-export interface EncodeLinesResult {
-  readonly patch: Patch | null
-  /** The lines the patched source decodes to (U+00A0 normalized). */
-  readonly expectedLines: readonly string[]
-}
-
-/** A code point that occurs in none of the strings (private use area). */
-function unusedCodePoint(strings: readonly string[]): string {
-  for (let cp = 0xe000; cp <= 0xf8ff; cp++) {
-    const c = String.fromCodePoint(cp)
-    if (strings.every((s) => !s.includes(c))) return c
-  }
-  throw new Error('Mend: no unused code point to mark line breaks with')
-}
-
-/**
- * Computes the patch for a text node split into `lines` by new <br> elements (written as `markup`).
- * Characters that stay keep their notation, like encodeEdit. Throws if the result cannot be encoded safely.
- */
-export function encodeLines(
-  source: string,
-  record: TextRecord,
-  lines: readonly string[],
-  preformattedHint: boolean,
-  markup: string,
-): EncodeLinesResult {
-  if (lines.length < 2) {
-    const result = encodeEdit(source, record, lines[0] ?? '', preformattedHint)
-    return { patch: result.patch, expectedLines: [result.expectedValue] }
-  }
-  const marker = unusedCodePoint([record.value, ...lines])
-  const result = encodeEdit(source, record, lines.join(marker), preformattedHint, {
-    marker,
-    markup,
-  })
-  return { patch: result.patch, expectedLines: result.expectedValue.split(marker) }
 }
 
 /** The value the DOM should hold after saving `value` (same U+00A0 rule as encodeEdit). Used to sync DOM and undo history. */

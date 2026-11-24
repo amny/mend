@@ -138,6 +138,28 @@ const inline = lines(
   '</html>',
 )
 
+// Phase 2: adding and removing strong / em / a / code. Existing elements have explicit end tags unless noted.
+const inlineFormat = lines(
+  '<!DOCTYPE html>',
+  '<html lang="ja">',
+  '<head>',
+  '  <meta charset="utf-8">',
+  '  <title>インライン装飾</title>',
+  '</head>',
+  '<body>',
+  '  <p id="plain">装飾のない普通の段落です。</p>',
+  '  <p id="entity">Tom &amp; Jerry&nbsp;と &copy 2026 の段落</p>',
+  '  <p id="existing">既存の<strong>強調</strong>と<em>斜体</em>と<code>code()</code>と<a href="https://example.com/?a=1&amp;b=2">リンク</a>。</p>',
+  '  <p id="attrs">属性付きの<strong class="hl" data-x="1">強調</strong>です。</p>',
+  '  <p id="nested"><strong>外側の<em>内側</em>強調</strong>の文。</p>',
+  '  <p id="in-link"><a href="#top">リンクの中の文</a></p>',
+  '  <p id="unclosed">閉じ忘れの<b>太字</p>',
+  '  <p id="br-style">既存の改行<br />の後ろ</p>',
+  '  <pre id="pre">整形済み\n  テキスト</pre>',
+  '</body>',
+  '</html>',
+)
+
 const scripts = lines(
   '<!DOCTYPE html>',
   '<html lang="ja">',
@@ -356,6 +378,7 @@ const fixtures: ReadonlyArray<readonly [string, string]> = [
   ['crlf.html', crlf],
   ['emoji.html', emoji],
   ['inline.html', inline],
+  ['inline-format.html', inlineFormat],
   ['scripts.html', scripts],
   ['implicit.html', implicit],
   ['malformed.html', malformed],

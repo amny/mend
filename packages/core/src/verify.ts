@@ -2,7 +2,7 @@
 import { buildDocument, parseSource, type ParsedSource } from './document'
 import { pathStep } from './label'
 import { validatePatches } from './patch'
-import type { DocNode, MendDocument, Patch } from './types'
+import type { DocNode, DocText, InlineNode, InlineNodes, MendDocument, Patch } from './types'
 
 export type VerificationIssueKind =
   | 'outside-patch'
@@ -27,14 +27,30 @@ export type VerificationResult =
   { readonly ok: true } | { readonly ok: false; readonly issues: readonly VerificationIssue[] }
 
 const MAX_ISSUES = 20
+const HTML_NS = 'http://www.w3.org/1999/xhtml'
 /** A <br> inserted by the editor (no attributes). */
 const NEW_BR: DocNode = {
   kind: 'element',
   tagName: 'br',
-  namespace: 'http://www.w3.org/1999/xhtml',
+  namespace: HTML_NS,
   attrs: [],
   children: [],
 }
+const INNER_TEXT: DocText = { kind: 'text', value: '', recordId: -1 }
+
+/** The tree node new content is expected to parse to. Texts inside new elements have no record. */
+const toDocNode = (n: InlineNode, base: DocText): DocNode =>
+  n.kind === 'text'
+    ? { ...base, value: n.value }
+    : n.kind === 'br'
+      ? NEW_BR
+      : {
+          kind: 'element',
+          tagName: n.tagName,
+          namespace: HTML_NS,
+          attrs: n.attrs,
+          children: n.children.map((c) => toDocNode(c, INNER_TEXT)),
+        }
 const ROOT_PATH = '(document)'
 const SKIPPED_PATH_TAGS = new Set(['html', 'body'])
 
@@ -100,14 +116,14 @@ function checkOutsidePatches(
 /**
  * @param original        document the patches were made against
  * @param newSource       patched source
- * @param expectedValues  record id -> expected lines for edited records ('' = text node removed; lines are
- *                        separated by new <br> elements)
+ * @param expectedValues  record id -> expected content of edited records (an empty text = text node removed; new
+ *                        <br>s and inline elements are expected as new nodes)
  * @param parsed          optional parse of newSource to reuse
  */
 export function verifySave(
   original: MendDocument,
   newSource: string,
-  expectedValues: ReadonlyMap<number, readonly string[]>,
+  expectedValues: ReadonlyMap<number, InlineNodes>,
   patches: readonly Patch[],
   parsed: ParsedSource = parseSource(newSource),
 ): VerificationResult {
@@ -141,8 +157,10 @@ export function verifySave(
   const expectedNodes = (n: DocNode): DocNode[] => {
     if (n.kind !== 'text' || n.recordId < 0) return [n]
     const record = original.records[n.recordId]
-    const lines = expectedValues.get(n.recordId) ?? [record?.value ?? n.value]
-    return lines.flatMap((value, i) => (i === 0 ? [{ ...n, value }] : [NEW_BR, { ...n, value }]))
+    const content = expectedValues.get(n.recordId) ?? [
+      { kind: 'text', value: record?.value ?? n.value },
+    ]
+    return content.map((c) => toDocNode(c, n))
   }
   const present = (n: DocNode): boolean => n.kind !== 'text' || n.value !== ''
 

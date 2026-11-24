@@ -24,7 +24,7 @@ describe('prepareSave', () => {
     if (!result.ok) return
     expect(result.source).toBe(src.replace('alpha', 'ALPHA').replace('gamma', 'gam ma'))
     expect(result.patches).toHaveLength(2)
-    expect(result.expectedValues.get(c.id)).toEqual(['gam ma'])
+    expect(result.expectedValues.get(c.id)).toEqual([{ kind: 'text', value: 'gam ma' }])
   })
 
   it('ignores edits whose value equals the original', () => {
@@ -114,8 +114,9 @@ describe('new <br> line breaks (lines)', () => {
     const at = src.indexOf('alpha') + 2
     expect(result.patches).toEqual([{ start: at, end: at, text: '<br>' }])
     expect(result.expectedValues.get(recordContaining(parseDocument(src), 'alpha').id)).toEqual([
-      'al',
-      'pha',
+      { kind: 'text', value: 'al' },
+      { kind: 'br' },
+      { kind: 'text', value: 'pha' },
     ])
   })
 

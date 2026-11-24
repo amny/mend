@@ -1,9 +1,10 @@
 // The save pipeline (requirements 4.4): patch generation -> application -> verification -> next document.
 import { buildDocument, parseSource } from './document'
-import { encodeLines, lineBreakMarkup } from './encodeEdit'
+import { lineBreakMarkup } from './encodeEdit'
+import { encodeInline, isUnchangedContent, toInlineNodes } from './inline'
 import type { RebasePart } from './document'
 import { applyPatches, mapOffset } from './patch'
-import type { MendDocument, Patch, TextEdit } from './types'
+import type { InlineNodes, MendDocument, Patch, TextEdit } from './types'
 import { verifySave, type VerificationIssue } from './verify'
 
 export type SaveErrorCode =
@@ -27,10 +28,10 @@ export interface SaveSuccess {
   readonly source: string
   readonly patches: readonly Patch[]
   /**
-   * Record id (of the document passed in) -> lines the DOM should hold after saving (one line unless new <br>s were
-   * inserted).
+   * Record id (of the document passed in) -> what the DOM should hold after saving (one text unless new <br>s or
+   * inline elements were inserted).
    */
-  readonly expectedValues: ReadonlyMap<number, readonly string[]>
+  readonly expectedValues: ReadonlyMap<number, InlineNodes>
   /** The new source of truth, keeping emptied text nodes as virtual records (same ids/order as the input). */
   readonly document: MendDocument
 }
@@ -69,14 +70,14 @@ export function prepareSave(
   const latest = new Map(edits.map((e) => [e.recordId, e]))
 
   const patches: Patch[] = []
-  const expectedValues = new Map<number, readonly string[]>()
+  const expectedValues = new Map<number, InlineNodes>()
   const markup = lineBreakMarkup(doc.source)
   for (const edit of latest.values()) {
     const record = doc.records[edit.recordId]
     if (!record) return fail('unknown-record', `Unknown text record id ${edit.recordId}`)
-    const lines = typeof edit.value === 'string' ? [edit.value] : edit.value
-    if (lines.length === 0) return fail('encode-failed', `Text record ${record.id} has no lines`)
-    if (lines.length === 1 && lines[0] === record.value) continue
+    const nodes = toInlineNodes(edit.value)
+    if (nodes.length === 0) return fail('encode-failed', `Text record ${record.id} has no nodes`)
+    if (isUnchangedContent(record, nodes)) continue
     if (record.status !== 'editable') {
       return fail(
         'non-editable',
@@ -84,9 +85,9 @@ export function prepareSave(
       )
     }
     try {
-      const result = encodeLines(doc.source, record, lines, edit.preformatted ?? false, markup)
+      const result = encodeInline(doc.source, record, nodes, edit.preformatted ?? false, markup)
       if (result.patch) patches.push(result.patch)
-      expectedValues.set(record.id, result.expectedLines)
+      expectedValues.set(record.id, result.expected)
     } catch (error: unknown) {
       return fail('encode-failed', describeError(error))
     }
@@ -118,16 +119,17 @@ export function prepareSave(
         expand: (id): readonly RebasePart[] | undefined => {
           const record = doc.records[id]
           if (!record) return undefined
-          const lines = expectedValues.get(id) ?? [record.value]
-          if (lines.length === 1) {
-            return lines[0] === ''
+          const content = expectedValues.get(id) ?? [{ kind: 'text', value: record.value }]
+          const [only] = content
+          if (content.length === 1 && only?.kind === 'text') {
+            return only?.kind === 'text' && only.value === ''
               ? [{ kind: 'virtual', anchor: mapOffset(finalPatches, record.start) }]
               : undefined
           }
-          return lines.flatMap((line, i): RebasePart[] => [
-            ...(i > 0 ? [{ kind: 'node' as const }] : []),
-            line === '' ? { kind: 'virtual' } : { kind: 'node' },
-          ])
+          // Top-level emptied texts stay as virtual nodes; new <br>s and elements are new nodes.
+          return content.map((n): RebasePart =>
+            n.kind === 'text' && n.value === '' ? { kind: 'virtual' } : { kind: 'node' },
+          )
         },
       },
       parsed,

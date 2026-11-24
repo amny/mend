@@ -9,7 +9,7 @@ const src =
 describe('verifySave', () => {
   const doc = parseDocument(src)
   const a = recordContaining(doc, 'alpha')
-  const expected = new Map([[a.id, ['ALPHA']]])
+  const expected = new Map([[a.id, [{ kind: 'text', value: 'ALPHA' } as const]]])
   const good = src.replace('alpha', 'ALPHA')
   const patch = { start: a.start, end: a.end, text: 'ALPHA' }
 

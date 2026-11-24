@@ -106,14 +106,34 @@ export interface MendDocument {
   readonly records: readonly TextRecord[]
 }
 
+/** Inline elements the editor may add around text (Phase 2). */
+export type InlineTag = 'strong' | 'em' | 'a' | 'code'
+
+/**
+ * What one source text node became: text, new <br>s and new inline elements. A text node that was split this way is
+ * still one record; the nodes are written into its source range.
+ */
+export type InlineNode =
+  | { readonly kind: 'text'; readonly value: string }
+  | { readonly kind: 'br' }
+  | {
+      readonly kind: 'element'
+      readonly tagName: InlineTag
+      /** Written in this order. Only for new elements (e.g. href of a new <a>). */
+      readonly attrs: readonly DocAttribute[]
+      readonly children: readonly InlineNode[]
+    }
+
+export type InlineNodes = readonly InlineNode[]
+
 /** The current value of an edited text node. */
 export interface TextEdit {
   readonly recordId: number
   /**
    * The new text. Two or more lines mean the text node is split by new <br> elements between the lines
-   * (Shift+Enter); a single line is the same as a string.
+   * (Shift+Enter); a single line is the same as a string. `{ nodes }` may also contain new inline elements.
    */
-  readonly value: string | readonly string[]
+  readonly value: string | readonly string[] | { readonly nodes: InlineNodes }
   /** Set by the editor when computed white-space is pre/pre-wrap/break-spaces. OR-ed with record.preformatted. */
   readonly preformatted?: boolean
 }

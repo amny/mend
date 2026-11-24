@@ -3,14 +3,16 @@
 export type * from './types'
 export { decodeUtf8, encodeUtf8, type DecodeError, type DecodeResult } from './encoding'
 export { parseDocument, PARSE_OPTIONS } from './document'
+export { encodeEdit, lineBreakMarkup, normalizeEditedValue, type EncodeResult } from './encodeEdit'
 export {
-  encodeEdit,
-  encodeLines,
-  lineBreakMarkup,
-  normalizeEditedValue,
-  type EncodeLinesResult,
-  type EncodeResult,
-} from './encodeEdit'
+  contentLines,
+  contentText,
+  encodeInline,
+  INLINE_TAGS,
+  normalizeInline,
+  toInlineNodes,
+  type EncodeInlineResult,
+} from './inline'
 export { applyPatches, mapOffset } from './patch'
 export {
   verifySave,
