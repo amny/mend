@@ -34,13 +34,14 @@ const unchanged = async (page: Page, name: string): Promise<void> => {
 
 test.describe('AC-04: structure never changes', () => {
   // Shift+Enter inserts a new <br> (AC-12, tested below).
-  test('Enter and Ctrl+B / I / U', async ({ page }) => {
+  // Ctrl+B / I / E add a new inline element since Phase 2 (packages/editor/e2e/formatting.spec.ts).
+  test('Enter and Ctrl+U / K', async ({ page }) => {
     await openFixture(page, 'basic.html')
     const before = await structure(page)
     await caret(page, 'p.lead', '月次で', 2)
     await page.keyboard.press('Enter')
     await caret(page, 'p.lead', '受注データ', 0, 5)
-    for (const key of ['b', 'i', 'u']) await page.keyboard.press(`ControlOrMeta+${key}`)
+    for (const key of ['u', 'k']) await page.keyboard.press(`ControlOrMeta+${key}`)
     expect(await structure(page)).toBe(before)
     await expectChanges(page, 0)
     await unchanged(page, 'basic.html')

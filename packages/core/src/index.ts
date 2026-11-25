@@ -7,6 +7,7 @@ export { encodeEdit, lineBreakMarkup, normalizeEditedValue, type EncodeResult } 
 export {
   contentLines,
   contentText,
+  contentTexts,
   encodeInline,
   INLINE_TAGS,
   normalizeInline,

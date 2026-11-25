@@ -24,11 +24,12 @@ test.describe('AC-04: structure never changes', () => {
     expect((await state(page)).changes).toEqual([])
   })
 
-  test('Ctrl+B / Ctrl+I / Ctrl+U on a selection', async ({ page }) => {
+  // Ctrl+B / I / E add a new inline element since Phase 2 (formatting.spec.ts).
+  test('Ctrl+U / Ctrl+K on a selection', async ({ page }) => {
     await open(page, 'basic.html')
     const before = await structure(page)
     await caret(page, 'p.lead', '受注データ', 0, 5)
-    for (const key of ['b', 'i', 'u']) await page.keyboard.press(`ControlOrMeta+${key}`)
+    for (const key of ['u', 'k']) await page.keyboard.press(`ControlOrMeta+${key}`)
     expect(await structure(page)).toBe(before)
     expect((await state(page)).changes).toEqual([])
   })

@@ -1,9 +1,13 @@
 // The editing view: iframe display, structure guard, IME, undo/redo, change list, search and post-save resync.
 // All side effects on the iframe live here; the decisions are made by the pure modules it imports.
 import {
-  contentLines,
+  contentTexts,
+  INLINE_TAGS,
   normalizeEditedValue,
   prepareSave as coreSave,
+  type InlineNode,
+  type InlineNodes,
+  type InlineTag,
   type MendDocument,
   type SaveOptions,
   type SaveResult,
@@ -24,9 +28,11 @@ import {
   type EntryKind,
   type History,
   type HistoryEntry,
+  type Part,
   type TextEntry,
+  type WrapEntry,
 } from './history'
-import { mapNodes, restoreVirtualTexts, type NodeMap } from './mapping'
+import { mapNodes, restoreVirtualTexts, type NewNodeKind, type NodeMap } from './mapping'
 import { createOverlay } from './overlay'
 import { revertMutations } from './revert'
 import { changedRange, findMatches, flattenLineBreaks } from './textRange'
@@ -66,6 +72,18 @@ export interface EditorState {
   readonly search: SearchState
   /** Where the caret is: the element (e.g. "p.lead") and the record label, or null outside editable text. */
   readonly caret: { readonly element: string; readonly label: string } | null
+  readonly formatting: FormattingState
+}
+
+/** Inline formatting at the selection (Phase 2). */
+export interface FormattingState {
+  /** The selection is a non-empty range inside one editable text node, so toggleFormat can add an element. */
+  readonly canWrap: boolean
+  /**
+   * Inline elements around the caret: 'new' ones (added in this editor and not saved) can be removed with
+   * toggleFormat; 'source' ones are part of the file.
+   */
+  readonly active: Readonly<Partial<Record<InlineTag, 'new' | 'source'>>>
 }
 
 export type Shortcut = 'save' | 'saveAs' | 'find'
@@ -83,10 +101,13 @@ export interface PreparedSave {
   readonly result: SaveResult
   /** The document the save was prepared from. */
   readonly document: MendDocument
-  /** Record id -> DOM lines at the time of preparing (one line unless new <br>s were inserted). */
+  /**
+   * Record id -> the values of its DOM text nodes at the time of preparing, in document order (one unless new <br>s
+   * or inline elements were inserted).
+   */
   readonly values: ReadonlyMap<number, readonly string[]>
-  /** New <br>s and the line text nodes around them that this save writes into the source. */
-  readonly lineBreaks: { readonly breaks: ReadonlySet<Element>; readonly texts: ReadonlySet<Text> }
+  /** New <br>s and inline elements, and the text nodes around and inside them, that this save writes. */
+  readonly structure: { readonly elements: ReadonlySet<Element>; readonly texts: ReadonlySet<Text> }
 }
 
 export interface MendEditor {
@@ -98,6 +119,12 @@ export interface MendEditor {
   readonly redo: () => void
   /** E-06: puts one text node back to its saved value. Recorded in the undo history. */
   readonly revertChange: (recordId: number) => void
+  /**
+   * Phase 2: adds a new `tag` element around the selection, or removes the new `tag` element around the caret.
+   * `href` is required for 'a'. Returns false when nothing was done (e.g. the selection spans several nodes, or the
+   * element is part of the source).
+   */
+  readonly toggleFormat: (tag: InlineTag, href?: string) => boolean
   /** E-06: scrolls to a changed text node and puts the caret at the change. */
   readonly revealChange: (recordId: number) => void
   /**
@@ -179,6 +206,27 @@ const JOINING_DELETES = new Set([
 
 type Entry = HistoryEntry<Text, Element>
 
+const NO_FORMATTING: FormattingState = { canWrap: false, active: {} }
+
+const isInlineTag = (tag: string): tag is InlineTag => (INLINE_TAGS as ReadonlySet<string>).has(tag)
+
+const sameFormatting = (a: FormattingState, b: FormattingState | undefined): boolean =>
+  b !== undefined &&
+  a.canWrap === b.canWrap &&
+  [...INLINE_TAGS].every((tag) => a.active[tag] === b.active[tag])
+
+/** The content as shown in the change list: new <br>s as "\n", new elements as tags (e.g. "a<strong>b</strong>"). */
+function describeContent(nodes: InlineNodes): string {
+  return nodes
+    .map((n) => {
+      if (n.kind === 'text') return n.value
+      if (n.kind === 'br') return '\n'
+      const attrs = n.attrs.map((a) => ` ${a.name}="${a.value}"`).join('')
+      return `<${n.tagName}${attrs}>${describeContent(n.children)}</${n.tagName}>`
+    })
+    .join('')
+}
+
 const htmlBlobUrl = (source: string): string =>
   URL.createObjectURL(new Blob([source], { type: 'text/html;charset=utf-8' }))
 
@@ -228,6 +276,8 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
   let history: History<Text, Element> = emptyHistory()
   /** <br> elements this editor inserted (Shift+Enter) that are not in the source of truth yet. */
   let newBreaks = new Set<Element>()
+  /** Inline elements this editor inserted (Phase 2) that are not in the source of truth yet. */
+  let newInlines = new Set<Element>()
   let readOnly: ReadOnlyReason | null = null
   /** Record ids whose node may differ from the record value. */
   let touched = new Set<number>()
@@ -262,6 +312,8 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
   }
 
   const isNewBreak = (n: Node): boolean => newBreaks.has(n as Element)
+  const newKind = (n: Node): NewNodeKind =>
+    newBreaks.has(n as Element) ? 'br' : newInlines.has(n as Element) ? 'inline' : undefined
   /** The text nodes of a record: its lines when split by new <br>s, else the one node. */
   const linesOfRecord = (id: number): readonly Text[] => {
     const lines = map.linesOf.get(id)
@@ -300,9 +352,59 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
   /** `value` of a node with [start, end) replaced by `insert`, offsets in DOM data. */
   const splice = (t: Text, start: number, end: number, insert: string): string =>
     placeholders.has(t) ? insert : t.data.slice(0, start) + insert + t.data.slice(end)
-  const valueOf = (id: number): string[] => linesOfRecord(id).map(textValue)
-  const isChanged = (lines: readonly string[], rec: TextRecord): boolean =>
-    lines.length !== 1 || lines[0] !== rec.value
+  /** The new elements of a record in document order (an element before the ones inside it). */
+  const newElementsOf = (id: number): Element[] => {
+    const out: Element[] = []
+    const visit = (el: Element): void => {
+      out.push(el)
+      if (newKind(el) === 'inline') {
+        el.childNodes.forEach((c) => {
+          if (newKind(c)) visit(c as Element)
+        })
+      }
+    }
+    let cur: Node | undefined = map.nodeOf[id]
+    for (let m = cur?.nextSibling; cur && m && newKind(m); m = cur.nextSibling) {
+      visit(m as Element)
+      const t = m.nextSibling
+      if (!isText(t)) break
+      cur = t
+    }
+    return out
+  }
+  /** What the record's text became in the DOM: texts, new <br>s and new inline elements. */
+  const contentOf = (id: number): InlineNodes => {
+    const first = map.nodeOf[id]
+    if (!first) return []
+    const fromNode = (n: Node): InlineNode => {
+      if (isText(n)) return { kind: 'text', value: textValue(n) }
+      const el = n as Element
+      if (newKind(el) === 'br') return { kind: 'br' }
+      if (!isInlineTag(el.localName)) {
+        throw new Error(`Mend: <${el.localName}> is not a new inline element`)
+      }
+      return {
+        kind: 'element',
+        tagName: el.localName,
+        attrs: Array.from(el.attributes, (a) => ({ name: a.name, value: a.value })),
+        children: Array.from(el.childNodes, fromNode),
+      }
+    }
+    if (!map.linesOf.has(id)) return [fromNode(first)]
+    const out: InlineNode[] = [fromNode(first)]
+    let cur: Node = first
+    for (let m = cur.nextSibling; m && newKind(m); m = cur.nextSibling) {
+      const t = m.nextSibling
+      if (!isText(t)) break
+      out.push(fromNode(m), fromNode(t))
+      cur = t
+    }
+    return out
+  }
+  const isChanged = (content: InlineNodes, rec: TextRecord): boolean => {
+    const [only] = content
+    return content.length !== 1 || only?.kind !== 'text' || only.value !== rec.value
+  }
 
   const recordOfNode = (n: Node | null | undefined): TextRecord | undefined => {
     if (!isText(n)) return undefined
@@ -397,7 +499,7 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
 
   /** Rebuilds the node map after the editor changed the structure itself (new <br>s). */
   const remap = (): void => {
-    const next = mapNodes(doc, mend, false, isNewBreak)
+    const next = mapNodes(doc, mend, false, newKind)
     if (next.ok) {
       map = next.map
       return
@@ -459,7 +561,7 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
       }
       discardOwnRecords()
       // Make sure the guard really restored the structure; otherwise stop editing (requirements 6.1).
-      const check = mapNodes(doc, mend, false, isNewBreak)
+      const check = mapNodes(doc, mend, false, newKind)
       if (!check.ok) {
         setReadOnly({
           code: 'guard-failed',
@@ -517,6 +619,33 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
     else setCaret(e.left, e.leftText.length)
   }
 
+  /** Inserts (`insert`) or removes the element of a wrap entry, with the texts around and inside it. */
+  const applyWrap = (e: WrapEntry<Text, Element>, insert: boolean): void => {
+    if (insert) {
+      e.left.after(e.element, e.right)
+      e.element.replaceChildren(e.inner)
+      writeText(e.left, e.leftText)
+      writeText(e.inner, e.innerText)
+      writeText(e.right, e.rightText)
+      newInlines.add(e.element)
+    } else {
+      e.element.remove()
+      e.right.remove()
+      writeText(e.left, e.leftText + e.innerText + e.rightText)
+    }
+    discardOwnRecords()
+    markTouched(e.left)
+    remap()
+    const sel = selection()
+    if (!sel) return
+    if (insert && e.inner.isConnected) {
+      sel.setBaseAndExtent(e.inner, 0, e.inner, e.inner.data.length)
+    } else if (!insert && e.left.isConnected) {
+      const start = e.leftText.length
+      sel.setBaseAndExtent(e.left, start, e.left, start + e.innerText.length)
+    }
+  }
+
   const applyText = (e: TextEntry<Text>, forward: boolean): void => {
     const [from, to] = forward ? [e.before, e.after] : [e.after, e.before]
     writeText(e.node, to)
@@ -533,6 +662,7 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
       return
     }
     if (isTextEntry(e)) applyText(e, forward)
+    else if (e.kind === 'wrap') applyWrap(e, forward === e.inserted)
     else applyBreak(e, forward === e.inserted)
     const focus = selection()?.focusNode
     const el = focus?.nodeType === Node.ELEMENT_NODE ? (focus as Element) : focus?.parentElement
@@ -635,6 +765,67 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
       time: Date.now(),
     }
     applyBreak(entry, false)
+    commit(entry)
+    return true
+  }
+
+  // --- Inline formatting (Phase 2) ---
+  /** Removes a new inline element that holds one text node (its text joins the texts around it). */
+  const unwrap = (element: Element): boolean => {
+    const left = element.previousSibling
+    const right = element.nextSibling
+    const inner = element.firstChild
+    if (!isText(left) || !isText(right) || !isText(inner) || element.childNodes.length !== 1) {
+      return false
+    }
+    const entry: WrapEntry<Text, Element> = {
+      kind: 'wrap',
+      inserted: false,
+      left,
+      element,
+      inner,
+      right,
+      leftText: textValue(left),
+      innerText: textValue(inner),
+      rightText: textValue(right),
+      time: Date.now(),
+    }
+    applyWrap(entry, false)
+    commit(entry)
+    return true
+  }
+
+  const toggleFormat = (tag: InlineTag, href?: string): boolean => {
+    if (readOnly !== null || composing) return false
+    flush()
+    const sel = selection()
+    const focus = sel?.focusNode
+    if (!sel || !isEditableText(focus)) return false
+    const around = focus.parentElement?.closest(tag)
+    if (around) {
+      // Removing an element of the source is a different operation (P2-3); a new <a> inside an <a> is never made.
+      return newInlines.has(around) ? unwrap(around) : false
+    }
+    const node = selectedText()
+    if (!node || node !== focus || sel.isCollapsed || placeholders.has(node)) return false
+    if (tag === 'a' && (href === undefined || href === '')) return false
+    const range = sel.getRangeAt(0)
+    const value = textValue(node)
+    const element = doc.createElement(tag)
+    if (tag === 'a' && href !== undefined) element.setAttribute('href', href)
+    const entry: WrapEntry<Text, Element> = {
+      kind: 'wrap',
+      inserted: true,
+      left: node,
+      element,
+      inner: doc.createTextNode(''),
+      right: doc.createTextNode(''),
+      leftText: value.slice(0, range.startOffset),
+      innerText: value.slice(range.startOffset, range.endOffset),
+      rightText: value.slice(range.endOffset),
+      time: Date.now(),
+    }
+    applyWrap(entry, true)
     commit(entry)
     return true
   }
@@ -744,7 +935,11 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
     } else if (key === 'f') {
       e.preventDefault()
       onShortcut?.('find')
-    } else if (key === 'b' || key === 'i' || key === 'u') {
+    } else if (key === 'b' || key === 'i' || key === 'e') {
+      e.preventDefault()
+      toggleFormat(key === 'b' ? 'strong' : key === 'i' ? 'em' : 'code')
+    } else if (key === 'u' || key === 'k') {
+      // No underline; links need a URL from the host page (P2-4).
       e.preventDefault()
     }
   }
@@ -765,7 +960,7 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
     const focus = sel?.focusNode
     const editable = isEditableText(focus) ? focus : undefined
     if (sel && editable) lastCaret = { node: editable, offset: sel.focusOffset }
-    if (editable !== caretNode) {
+    if (editable !== caretNode || !sameFormatting(formattingInfo(), state.formatting)) {
       caretNode = editable
       emit(false)
     }
@@ -894,14 +1089,35 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
     const changes: ChangeEntry[] = []
     const stillTouched = new Set<number>()
     for (const id of [...touched].sort((a, b) => a - b)) {
-      const lines = valueOf(id)
+      const content = contentOf(id)
       const rec = mend.records[id]
-      if (lines.length === 0 || !rec || !isChanged(lines, rec)) continue
+      if (content.length === 0 || !rec || !isChanged(content, rec)) continue
       stillTouched.add(id)
-      changes.push({ recordId: id, label: rec.label, before: rec.value, after: lines.join('\n') })
+      changes.push({
+        recordId: id,
+        label: rec.label,
+        before: rec.value,
+        after: describeContent(content),
+      })
     }
     touched = stillTouched
     return changes
+  }
+
+  const formattingInfo = (): FormattingState => {
+    const sel = selection()
+    const focus = sel?.focusNode
+    if (!sel || readOnly !== null || !isEditableText(focus)) return NO_FORMATTING
+    const active: Partial<Record<InlineTag, 'new' | 'source'>> = {}
+    for (let el = focus.parentElement; el; el = el.parentElement) {
+      const tag = el.localName
+      if (isInlineTag(tag) && active[tag] === undefined) {
+        active[tag] = newInlines.has(el) ? 'new' : 'source'
+      }
+    }
+    const node = selectedText()
+    const canWrap = node === focus && !sel.isCollapsed && !placeholders.has(focus) && !composing
+    return { canWrap, active }
   }
 
   const caretInfo = (): EditorState['caret'] => {
@@ -921,6 +1137,7 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
       canRedo: history.redo.length > 0,
       search: { query: searchQuery, count: searchRanges.length, current: searchCurrent },
       caret: caretInfo(),
+      formatting: formattingInfo(),
     }
     updateHighlights(changes)
     listeners.forEach((l) => l(state))
@@ -1041,15 +1258,36 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
       )
       return
     }
-    // Carry the unsaved values and new <br>s over (written before the observer is attached, so no records are made).
+    // Carry the unsaved values, new <br>s and new inline elements over (written before the observer is attached, so
+    // no records are made).
     const textMap = new Map<Text, Text>()
-    const brMap = new Map<Element, Element>()
+    const elementMap = new Map<Element, Element>()
     const oldBreaks = newBreaks
+    const oldInlines = newInlines
     newBreaks = new Set()
+    newInlines = new Set()
+    const oldKind = (n: Node): NewNodeKind =>
+      oldBreaks.has(n as Element) ? 'br' : oldInlines.has(n as Element) ? 'inline' : undefined
+    const carried: [Text, Text][] = []
+    const carry = (n: Node): ChildNode => {
+      if (isText(n)) {
+        const t = doc.createTextNode('')
+        textMap.set(n, t)
+        carried.push([n, t])
+        return t
+      }
+      const el = n as Element
+      const copy = doc.createElement(el.localName)
+      Array.from(el.attributes).forEach((a) => copy.setAttribute(a.name, a.value))
+      elementMap.set(el, copy)
+      if (oldKind(el) === 'br') newBreaks.add(copy)
+      else newInlines.add(copy)
+      copy.append(...Array.from(el.childNodes, carry))
+      return copy
+    }
     for (let id = 0; id < mend.records.length; id++) {
-      const from = oldMap.linesOf.get(id) ?? [oldMap.nodeOf[id]]
+      const first = oldMap.nodeOf[id]
       const anchor = fresh.map.nodeOf[id]
-      const first = from[0]
       if (touched.has(id) && (!first || !anchor)) {
         attachDocument()
         stopAfterNavigation(`record ${id} has no text node after loading the document again`)
@@ -1058,21 +1296,20 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
       if (!first || !anchor) continue
       textMap.set(first, anchor)
       if (touched.has(id)) writeText(anchor, textValue(first))
-      let last: Text = anchor
-      for (const line of from.slice(1)) {
-        const oldBr = line?.previousSibling
-        if (!line || !oldBr || !oldBreaks.has(oldBr as Element)) continue
-        const br = doc.createElement('br')
-        const text = doc.createTextNode('')
-        last.after(br, text)
-        writeText(text, textValue(line))
-        newBreaks.add(br)
-        brMap.set(oldBr as Element, br)
-        textMap.set(line, text)
-        last = text
+      let last: ChildNode = anchor
+      let cur: Node = first
+      for (let m = cur.nextSibling; m && oldKind(m); m = cur.nextSibling) {
+        const t = m.nextSibling
+        if (!isText(t)) break
+        const copies = [carry(m), carry(t)]
+        last.after(...copies)
+        last = copies[1] ?? last
+        cur = t
       }
     }
-    const next = mapNodes(doc, mend, false, isNewBreak)
+    // After inserting: an empty line after a <br> gets its placeholder from its position.
+    carried.forEach(([from, to]) => writeText(to, textValue(from)))
+    const next = mapNodes(doc, mend, false, newKind)
     if (!next.ok) {
       attachDocument()
       stopAfterNavigation(
@@ -1083,7 +1320,7 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
     const moved = mapHistoryNodes(
       history,
       (node) => textMap.get(node),
-      (br) => brMap.get(br),
+      (el) => elementMap.get(el),
     )
     if (!moved) console.warn('Mend: cleared the undo history: a node was not found after reloading')
     history = moved ?? emptyHistory()
@@ -1127,6 +1364,7 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
     getDocument: () => mend,
     undo,
     redo,
+    toggleFormat,
     revertChange: (recordId) => {
       const node = map.nodeOf[recordId]
       const rec = mend.records[recordId]
@@ -1137,37 +1375,44 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
         change(node, rec.value, 'revert', r.endAfter)
         return
       }
-      // Join the lines from the last one, then put the text back: one undo step.
+      // Remove the new elements (inner and later ones first), then put the text back: one undo step.
       flush()
-      const datas = lines.map(textValue)
-      const parts: (TextEntry<Text> | BreakEntry<Text, Element>)[] = []
-      for (let i = lines.length - 1; i > 0; i--) {
-        const left = lines[i - 1]
-        const right = lines[i]
-        const br = right?.previousSibling
-        if (!left || !right || !br || !isNewBreak(br)) return
-        parts.push({
-          kind: 'break',
+      const parts: Part<Text, Element>[] = []
+      const apply = (part: Part<Text, Element>): void => {
+        applyEntry(part, true)
+        parts.push(part)
+      }
+      for (const el of newElementsOf(recordId).reverse()) {
+        const left = el.previousSibling
+        const right = el.nextSibling
+        const inner = el.firstChild
+        if (!isText(left) || !isText(right)) break
+        const time = Date.now()
+        if (isNewBreak(el)) {
+          const leftText = textValue(left)
+          const rightText = textValue(right)
+          apply({ kind: 'break', inserted: false, left, br: el, right, leftText, rightText, time })
+          continue
+        }
+        if (!isText(inner) || el.childNodes.length !== 1) break
+        apply({
+          kind: 'wrap',
           inserted: false,
           left,
-          br: br as Element,
+          element: el,
+          inner,
           right,
-          leftText: datas[i - 1] ?? '',
-          rightText: datas[i] ?? '',
-          time: Date.now(),
+          leftText: textValue(left),
+          innerText: textValue(inner),
+          rightText: textValue(right),
+          time,
         })
-        datas[i - 1] = (datas[i - 1] ?? '') + (datas[i] ?? '')
       }
-      parts.push({
-        node,
-        before: datas[0] ?? '',
-        after: rec.value,
-        kind: 'revert',
-        time: Date.now(),
-      })
-      const entry: Entry = { kind: 'group', entries: parts, time: Date.now() }
-      applyEntry(entry, true)
-      commit(entry)
+      // Only when every new element is gone: the text node holds the whole text again.
+      if (!map.linesOf.has(recordId)) {
+        apply({ node, before: textValue(node), after: rec.value, kind: 'revert', time: Date.now() })
+      }
+      if (parts.length > 0) commit({ kind: 'group', entries: parts, time: Date.now() })
     },
     revealPath: (path) => {
       const steps = path.split(' › ')
@@ -1218,27 +1463,25 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
       }
       const edits: TextEdit[] = []
       const values = new Map<number, readonly string[]>()
-      const breaks = new Set<Element>()
+      const elements = new Set<Element>()
       const texts = new Set<Text>()
       for (const id of ids) {
         const node = map.nodeOf[id]
         const rec = mend.records[id]
-        const lines = valueOf(id)
-        if (!node || !rec || !isChanged(lines, rec)) continue
-        const value = lines.length === 1 ? (lines[0] ?? '') : lines
-        edits.push({ recordId: id, value, preformatted: isPreformatted(node) })
-        values.set(id, lines)
-        map.linesOf.get(id)?.forEach((line, i) => {
-          texts.add(line)
-          const br = line.previousSibling
-          if (i > 0 && br && isNewBreak(br)) breaks.add(br as Element)
-        })
+        const content = contentOf(id)
+        if (!node || !rec || !isChanged(content, rec)) continue
+        edits.push({ recordId: id, value: { nodes: content }, preformatted: isPreformatted(node) })
+        values.set(id, linesOfRecord(id).map(textValue))
+        if (map.linesOf.has(id)) {
+          linesOfRecord(id).forEach((line) => texts.add(line))
+          newElementsOf(id).forEach((el) => elements.add(el))
+        }
       }
       return {
         result: coreSave(mend, edits, saveOptions),
         document: mend,
         values,
-        lineBreaks: { breaks, texts },
+        structure: { elements, texts },
       }
     },
     commitSave: (prepared) => {
@@ -1251,8 +1494,7 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
       const old = mend
       // 1. The DOM takes the values the new source decodes to (U+00A0 rule), unless the user typed meanwhile.
       for (const [id, content] of result.expectedValues) {
-        const expected = contentLines(content)
-        if (!expected) continue
+        const expected = contentTexts(content)
         const lines = linesOfRecord(id)
         const current = lines.map(textValue)
         if (!sameLines(prepared.values.get(id), current) || sameLines(expected, current)) continue
@@ -1278,18 +1520,24 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
           return value
         }
       })
-      // 2b. Saved <br>s are part of the source now: history that would remove them is dropped (decided with the
-      // user: line breaks cannot be undone across a save; plain text edits still can).
-      const { breaks: saved, texts: savedTexts } = prepared.lineBreaks
-      history = filterEntries(history, (part) =>
-        isTextEntry(part)
-          ? !savedTexts.has(part.node)
-          : !savedTexts.has(part.left) && !savedTexts.has(part.right) && !saved.has(part.br),
-      )
+      // 2b. Saved <br>s and inline elements are part of the source now: history that would remove them is dropped
+      // (decided with the user: line breaks and formatting cannot be undone across a save; plain text edits still can).
+      const { elements: saved, texts: savedTexts } = prepared.structure
+      history = filterEntries(history, (part) => {
+        if (isTextEntry(part)) return !savedTexts.has(part.node)
+        if (part.kind === 'wrap') {
+          return (
+            ![part.left, part.inner, part.right].some((t) => savedTexts.has(t)) &&
+            !saved.has(part.element)
+          )
+        }
+        return !savedTexts.has(part.left) && !savedTexts.has(part.right) && !saved.has(part.br)
+      })
       newBreaks = new Set([...newBreaks].filter((br) => !saved.has(br)))
+      newInlines = new Set([...newInlines].filter((el) => !saved.has(el)))
       // 3. Rebuild the node map against the new source of truth (S-05).
       const nodes = [...touched].flatMap((id) => linesOfRecord(id))
-      const next = mapNodes(doc, result.document, false, isNewBreak)
+      const next = mapNodes(doc, result.document, false, newKind)
       mend = result.document
       if (!next.ok) {
         map = { recordOf: new Map(), nodeOf: [], linesOf: new Map() }

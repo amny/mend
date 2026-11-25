@@ -98,9 +98,10 @@ function unusedCodePoints(count: number, strings: readonly string[]): string[] {
   return out
 }
 
-function textsOf(nodes: InlineNodes): string[] {
+/** The texts of the content in document order (one per DOM text node). */
+export function contentTexts(nodes: InlineNodes): string[] {
   return nodes.flatMap((n) =>
-    n.kind === 'text' ? [n.value] : n.kind === 'element' ? textsOf(n.children) : [],
+    n.kind === 'text' ? [n.value] : n.kind === 'element' ? contentTexts(n.children) : [],
   )
 }
 
@@ -130,7 +131,7 @@ export function encodeInline(
   }
 
   const markups = [...new Set(markupsOf(content, brMarkup))]
-  const codePoints = unusedCodePoints(markups.length, [record.value, ...textsOf(content)])
+  const codePoints = unusedCodePoints(markups.length, [record.value, ...contentTexts(content)])
   const markerOf = new Map(markups.map((m, i) => [m, codePoints[i] ?? '']))
   const markers: Markers = new Map(markups.map((m, i) => [codePoints[i] ?? '', m]))
   const marker = (markup: string): string => {

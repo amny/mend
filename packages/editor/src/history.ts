@@ -30,17 +30,36 @@ export interface BreakEntry<N, B> {
   readonly time: number
 }
 
-/** Several changes undone and redone as one step (e.g. reverting a text that has line breaks). Applied in order. */
-export interface GroupEntry<N, B> {
-  readonly kind: 'group'
-  readonly entries: readonly (TextEntry<N> | BreakEntry<N, B>)[]
+/**
+ * A new inline element was inserted around part of a text (`inserted`) or removed again (Phase 2). Inserted: `left`
+ * held leftText + innerText + rightText, then `left` holds leftText, `element` (holding only `inner` = innerText) and
+ * `right` (rightText) follow it. Removed is the reverse.
+ */
+export interface WrapEntry<N, B> {
+  readonly kind: 'wrap'
+  readonly inserted: boolean
+  readonly left: N
+  readonly element: B
+  readonly inner: N
+  readonly right: N
+  readonly leftText: string
+  readonly innerText: string
+  readonly rightText: string
   readonly time: number
 }
 
-export type HistoryEntry<N, B = never> = TextEntry<N> | BreakEntry<N, B> | GroupEntry<N, B>
+/** Several changes undone and redone as one step (e.g. reverting a text that has line breaks). Applied in order. */
+export interface GroupEntry<N, B> {
+  readonly kind: 'group'
+  readonly entries: readonly (TextEntry<N> | BreakEntry<N, B> | WrapEntry<N, B>)[]
+  readonly time: number
+}
+
+export type HistoryEntry<N, B = never> =
+  TextEntry<N> | BreakEntry<N, B> | WrapEntry<N, B> | GroupEntry<N, B>
 
 export const isTextEntry = <N, B>(e: HistoryEntry<N, B>): e is TextEntry<N> =>
-  e.kind !== 'break' && e.kind !== 'group'
+  e.kind !== 'break' && e.kind !== 'wrap' && e.kind !== 'group'
 
 export interface History<N, B = never> {
   readonly undo: readonly HistoryEntry<N, B>[]
@@ -109,7 +128,7 @@ export function redo<N, B>(history: History<N, B>): Step<N, B> | undefined {
   }
 }
 
-type Part<N, B> = TextEntry<N> | BreakEntry<N, B>
+export type Part<N, B> = TextEntry<N> | BreakEntry<N, B> | WrapEntry<N, B>
 
 /** Rewrites every entry part; undefined from `fn` drops the entry (a group is dropped as a whole). */
 function mapEntries<N, B, M, C>(
@@ -156,6 +175,7 @@ export function filterEntries<N, B>(
 
 /**
  * Moves every entry to other node keys (used when the editing document was loaded again, requirements 5.1).
+ * `br` maps every new element (<br>s and inline elements).
  * Returns undefined when some node has no counterpart, so the caller can decide what to drop.
  */
 export function mapNodes<N, B, M, C>(
@@ -169,6 +189,22 @@ export function mapNodes<N, B, M, C>(
       const node = text(part.node)
       if (node === undefined) missing = true
       return node === undefined ? undefined : { ...part, node }
+    }
+    if (part.kind === 'wrap') {
+      const left = text(part.left)
+      const inner = text(part.inner)
+      const right = text(part.right)
+      const element = br(part.element)
+      if (
+        left === undefined ||
+        inner === undefined ||
+        right === undefined ||
+        element === undefined
+      ) {
+        missing = true
+        return undefined
+      }
+      return { ...part, left, inner, right, element }
     }
     const left = text(part.left)
     const right = text(part.right)

@@ -2,13 +2,22 @@
 import type { DocNode, MendDocument } from '@mend/core'
 
 export interface NodeMap {
-  /** Text node -> record id (every line of a text split by new <br>s maps to the same record). */
+  /**
+   * Text node -> record id (every text node of a text split by new <br>s or new inline elements maps to the same
+   * record).
+   */
   readonly recordOf: ReadonlyMap<Text, number>
-  /** Record id -> text node (the first line). */
+  /** Record id -> text node (the first one). */
   readonly nodeOf: readonly (Text | undefined)[]
-  /** Record id -> its lines, for texts split by new <br>s only (first line included). */
+  /**
+   * Record id -> all its text nodes in document order (first included), for texts split by new <br>s or new inline
+   * elements only. Called "lines" for the <br> case.
+   */
   readonly linesOf: ReadonlyMap<number, readonly Text[]>
 }
+
+/** What the editor inserted: a new <br> or a new inline element (Phase 2); undefined for anything else. */
+export type NewNodeKind = 'br' | 'inline' | undefined
 
 export interface MappingMismatch {
   /** CSS-like path of the first mismatch, e.g. "html > body > div:nth-child(2)". */
@@ -43,12 +52,37 @@ export function mapNodes(
   doc: Document,
   mend: MendDocument,
   checkText: boolean,
-  /** <br> elements inserted by the editor (not in the source): each is followed by the next line's text node. */
-  isNewBreak: (node: Node) => boolean = () => false,
+  /**
+   * Elements inserted by the editor (not in the source). Each is followed by a text node of the same record; a new
+   * inline element holds a text node, then any number of (new element, text node) pairs.
+   */
+  newKind: (node: Node) => NewNodeKind = () => undefined,
 ): MappingResult {
   const recordOf = new Map<Text, number>()
   const nodeOf: (Text | undefined)[] = new Array<Text | undefined>(mend.records.length)
   const linesOf = new Map<number, readonly Text[]>()
+
+  /** Collects the text nodes inside a new inline element (they belong to the record of the text it was made from). */
+  const collectInline = (el: Element, id: number, lines: Text[], path: string): void => {
+    const children = el.childNodes
+    const first = children[0]
+    if (first?.nodeType !== Node.TEXT_NODE) {
+      throw new Mismatch(path, `a new <${el.localName}> does not start with a text`)
+    }
+    lines.push(first as Text)
+    recordOf.set(first as Text, id)
+    for (let i = 1; i < children.length; i += 2) {
+      const m = children[i]
+      const t = children[i + 1]
+      const kind = m ? newKind(m) : undefined
+      if (!m || !kind || t?.nodeType !== Node.TEXT_NODE) {
+        throw new Mismatch(path, `a new <${el.localName}> holds unexpected nodes`)
+      }
+      if (kind === 'inline') collectInline(m as Element, id, lines, path)
+      lines.push(t as Text)
+      recordOf.set(t as Text, id)
+    }
+  }
 
   const walk = (domParent: Node, docChildren: readonly DocNode[], path: string): void => {
     const domChildren = domParent.childNodes
@@ -78,11 +112,12 @@ export function mapNodes(
             nodeOf[d.recordId] = text
           }
           const lines = [text]
-          for (let br = domChildren[k]; br && isNewBreak(br); br = domChildren[k]) {
+          for (let m = domChildren[k]; m && newKind(m); m = domChildren[k]) {
             const next = domChildren[k + 1]
             if (d.recordId < 0 || next?.nodeType !== Node.TEXT_NODE) {
-              throw new Mismatch(here, 'a new <br> is not between two lines of an editable text')
+              throw new Mismatch(here, 'a new element is not between two texts of an editable text')
             }
+            if (newKind(m) === 'inline') collectInline(m as Element, d.recordId, lines, here)
             lines.push(next as Text)
             recordOf.set(next as Text, d.recordId)
             k += 2

@@ -51,11 +51,13 @@ const HEADING_TAGS = new Set(['h1', 'h2', 'h3', 'h4', 'h5', 'h6'])
 const ASCII_WHITESPACE_ONLY = /^[ \t\n\f\r]*$/
 
 /**
- * What an old text node became in the new tree: new nodes (text or <br>) and virtual (emptied) text nodes.
- * A virtual part without `anchor` sits next to a new <br> and is anchored at its edge.
+ * What an old text node became in the new tree: new nodes (text, <br>, inline elements) and virtual (emptied) text
+ * nodes. A virtual part without `anchor` sits next to a new node and is anchored at its edge (or, alone in a new
+ * element, right after its start tag). `children` describes the children of a new element the same way.
  */
 export type RebasePart =
-  { readonly kind: 'node' } | { readonly kind: 'virtual'; readonly anchor?: number }
+  | { readonly kind: 'node'; readonly children?: readonly RebasePart[] }
+  | { readonly kind: 'virtual'; readonly anchor?: number }
 
 /** Old-tree counterpart used when rebuilding after a save, to keep emptied text nodes as virtual nodes. */
 export interface RebaseContext {
@@ -204,7 +206,12 @@ export function buildDocument(
     return { kind: 'text', value: '', recordId: id }
   }
 
-  function convertElement(el: P5Element, ctx: WalkContext, old: DocNode | undefined): DocElement {
+  function convertElement(
+    el: P5Element,
+    ctx: WalkContext,
+    old: DocNode | undefined,
+    plan?: readonly RebasePart[],
+  ): DocElement {
     if (el.namespaceURI === HTML_NS && HEADING_TAGS.has(el.tagName)) {
       lastHeading = normalizeHeading(textContent(el)) ?? lastHeading
     }
@@ -214,7 +221,7 @@ export function buildDocument(
       ancestors: [...ctx.ancestors, { tagName: el.tagName, className: firstClass(el) }],
     }
     const oldElement = old?.kind === 'element' ? old : undefined
-    const children = convertChildren(el, childCtx, oldElement?.children)
+    const children = convertChildren(el, childCtx, oldElement?.children, plan)
     const base = {
       kind: 'element' as const,
       tagName: el.tagName,
@@ -260,9 +267,10 @@ export function buildDocument(
     index: number,
     ctx: WalkContext,
     old: DocNode | undefined,
+    plan?: readonly RebasePart[],
   ): DocNode {
     if (isText(node)) return convertText(node, parent, index, ctx)
-    if (isElement(node)) return convertElement(node, ctx, old)
+    if (isElement(node)) return convertElement(node, ctx, old, plan)
     return convertLeaf(node)
   }
 
@@ -270,19 +278,21 @@ export function buildDocument(
     parent: P5ParentNode,
     ctx: WalkContext,
     oldChildren: readonly DocNode[] | undefined,
+    /** The children of a new element, as planned by the rebase (instead of old children). */
+    plan?: readonly RebasePart[],
   ): DocNode[] {
     const nodes = parent.childNodes
-    if (!rebase || oldChildren === undefined) {
+    if (!plan && (!rebase || oldChildren === undefined)) {
       return nodes.map((n, i) => convertChild(n, parent, i, ctx, undefined))
     }
     // Walk old children; emptied old text nodes become virtual nodes, split ones their lines and <br>s, everything
     // else consumes a new node.
     const out: DocNode[] = []
     let j = 0
-    const take = (oldChild: DocNode | undefined): void => {
+    const take = (oldChild: DocNode | undefined, childPlan?: readonly RebasePart[]): void => {
       const node = nodes[j]
       if (!node) throw new Error('Mend: rebase failed: new tree has fewer children than expected')
-      out.push(convertChild(node, parent, out.length, ctx, oldChild))
+      out.push(convertChild(node, parent, out.length, ctx, oldChild, childPlan))
       j += 1
     }
     const edge = (node: P5ChildNode | undefined, side: 'start' | 'end'): number => {
@@ -290,21 +300,33 @@ export function buildDocument(
       if (!loc) throw new Error('Mend: rebase failed: no source location next to an emptied line')
       return side === 'start' ? loc.startOffset : loc.endOffset
     }
-    for (const oldChild of oldChildren) {
-      const parts = oldChild.kind === 'text' ? rebase.expand(oldChild.recordId) : undefined
-      if (!parts) {
-        take(oldChild)
-        continue
-      }
+    const startTagEnd = (): number => {
+      const end = isElement(parent) ? parent.sourceCodeLocation?.startTag?.endOffset : undefined
+      if (end === undefined)
+        throw new Error('Mend: rebase failed: no start tag around an emptied text')
+      return end
+    }
+    const place = (parts: readonly RebasePart[]): void => {
       parts.forEach((part, k) => {
         if (part.kind === 'node') {
-          take(undefined)
+          take(undefined, part.children)
           return
         }
-        // An emptied line: after the previous new node (a <br>), or before the next one.
-        const anchor = part.anchor ?? (k > 0 ? edge(nodes[j - 1], 'end') : edge(nodes[j], 'start'))
+        // An emptied text: after the previous new node, or before the next one, or alone in a new element.
+        const anchor =
+          part.anchor ??
+          (k > 0 ? edge(nodes[j - 1], 'end') : nodes[j] ? edge(nodes[j], 'start') : startTagEnd())
         out.push(virtualText(anchor, parent, out.length, ctx))
       })
+    }
+    if (plan) {
+      place(plan)
+    } else {
+      for (const oldChild of oldChildren ?? []) {
+        const parts = oldChild.kind === 'text' ? rebase?.expand(oldChild.recordId) : undefined
+        if (parts) place(parts)
+        else take(oldChild)
+      }
     }
     if (j !== nodes.length)
       throw new Error('Mend: rebase failed: new tree has more children than expected')

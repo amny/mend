@@ -113,6 +113,45 @@ describe('adding inline elements (Phase 2)', () => {
     expect(ok(prepareSave(next, [])).source).toBe(result.source)
   })
 
+  it('keeps emptied texts inside new elements as virtual records after saving', () => {
+    const record = recordContaining(doc, '装飾のない')
+    const nodes = [
+      t('装飾のない'),
+      el('em', [t('普通の'), el('code', [t('段落')]), t('')]),
+      t('です。'),
+      el('strong', [t('')]),
+      t(''),
+    ]
+    const result = ok(prepareSave(doc, [{ recordId: record.id, value: { nodes } }]))
+    expect(result.source).toBe(
+      src.replace(
+        '装飾のない普通の段落です。',
+        '装飾のない<em>普通の<code>段落</code></em>です。<strong></strong>',
+      ),
+    )
+    const p = result.document.tree.children
+      .flatMap((n) => (n.kind === 'element' ? n.children : []))
+      .flatMap((n) => (n.kind === 'element' && n.tagName === 'body' ? n.children : []))
+      .find((n) => n.kind === 'element' && n.attrs.some((a) => a.value === 'plain'))
+    if (p?.kind !== 'element') throw new Error('no #plain')
+    const shape = (n: (typeof p.children)[number]): unknown =>
+      n.kind === 'text'
+        ? result.document.records[n.recordId]?.virtual
+          ? 'virtual'
+          : n.value
+        : n.kind === 'element'
+          ? { [n.tagName]: n.children.map(shape) }
+          : n.kind
+    expect(p.children.map(shape)).toEqual([
+      '装飾のない',
+      { em: ['普通の', { code: ['段落'] }, 'virtual'] },
+      'です。',
+      { strong: ['virtual'] },
+      'virtual',
+    ])
+    expect(ok(prepareSave(result.document, [])).source).toBe(result.source)
+  })
+
   it('nests new elements and combines them with new <br>s', () => {
     const record = recordContaining(doc, '装飾のない')
     const nodes = [

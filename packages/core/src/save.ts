@@ -4,7 +4,7 @@ import { lineBreakMarkup } from './encodeEdit'
 import { encodeInline, isUnchangedContent, toInlineNodes } from './inline'
 import type { RebasePart } from './document'
 import { applyPatches, mapOffset } from './patch'
-import type { InlineNodes, MendDocument, Patch, TextEdit } from './types'
+import type { InlineNode, InlineNodes, MendDocument, Patch, TextEdit } from './types'
 import { verifySave, type VerificationIssue } from './verify'
 
 export type SaveErrorCode =
@@ -126,10 +126,14 @@ export function prepareSave(
               ? [{ kind: 'virtual', anchor: mapOffset(finalPatches, record.start) }]
               : undefined
           }
-          // Top-level emptied texts stay as virtual nodes; new <br>s and elements are new nodes.
-          return content.map((n): RebasePart =>
-            n.kind === 'text' && n.value === '' ? { kind: 'virtual' } : { kind: 'node' },
-          )
+          // Emptied texts stay as virtual nodes (also inside new elements); everything else is a new node.
+          const toPart = (n: InlineNode): RebasePart =>
+            n.kind === 'text' && n.value === ''
+              ? { kind: 'virtual' }
+              : n.kind === 'element'
+                ? { kind: 'node', children: n.children.map(toPart) }
+                : { kind: 'node' }
+          return content.map(toPart)
         },
       },
       parsed,
