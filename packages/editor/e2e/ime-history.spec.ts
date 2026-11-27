@@ -151,7 +151,7 @@ test('AC-11: reverting one change keeps the others', async ({ page }) => {
   expect(s.changes).toHaveLength(2)
   const first = s.changes[0]
   if (!first) throw new Error('no change')
-  await page.evaluate((id) => window.mendTest.editor().revertChange(id), first.recordId)
+  await page.evaluate((id) => window.mendTest.editor().revertChange(id), first.id)
   const after = await state(page)
   expect(after.changes.map((c) => c.after)).toEqual([
     '営業部門からは日次Bでの把握が求められている。',

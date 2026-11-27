@@ -22,6 +22,7 @@ export {
   type VerificationResult,
 } from './verify'
 export {
+  isRemovableElement,
   prepareSave,
   type SaveError,
   type SaveErrorCode,

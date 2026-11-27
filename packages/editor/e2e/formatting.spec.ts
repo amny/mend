@@ -91,31 +91,35 @@ test('Shift+Enter inside a new element writes the file’s <br> notation', async
   expectSingleReplacement(original(), source, '普通の段落', '<strong>普通<br />の</strong>段落')
 })
 
-test('a new <a> gets its href; no <a> is made inside an existing link', async ({ page }) => {
+test('a new <a> gets its href; inside a link the link is removed instead of nested', async ({
+  page,
+}) => {
   await open(page, FIXTURE)
   await caret(page, '#plain', '普通の', 0, 3)
   expect(await toggle(page, 'a')).toBe(false)
   expect(await toggle(page, 'a', 'https://example.com/?x=1&y="2"')).toBe(true)
+  await caret(page, '#plain a', '普通の', 0, 1)
+  await expect.poll(async () => (await state(page)).formatting.active.a).toBe('new')
   await caret(page, '#in-link', '中の', 0, 2)
-  expect(await toggle(page, 'a', '#x')).toBe(false)
+  expect(await toggle(page, 'a', '#x')).toBe(true)
+  expect(await innerHtml(page, '#in-link')).toBe('リンクの中の文')
   const { source } = await saveOk(page)
-  expectSingleReplacement(
-    original(),
-    source,
-    '普通の段落',
-    '<a href="https://example.com/?x=1&amp;y=&quot;2&quot;">普通の</a>段落',
+  expect(source).toBe(
+    original()
+      .replace(
+        '普通の段落',
+        '<a href="https://example.com/?x=1&amp;y=&quot;2&quot;">普通の</a>段落',
+      )
+      .replace('<a href="#top">リンクの中の文</a>', 'リンクの中の文'),
   )
 })
 
-test('elements of the source are not removed, and selections across nodes are not wrapped', async ({
-  page,
-}) => {
+test('selections across nodes are not wrapped', async ({ page }) => {
   await open(page, FIXTURE)
   const before = await structure(page)
-  await caret(page, '#existing strong', '強調', 0, 2)
-  await expect.poll(async () => (await state(page)).formatting.active.strong).toBe('source')
-  await page.keyboard.press('ControlOrMeta+b')
-  await page.evaluate(() => window.mendTest.selectAcross('既存の', 1, '斜体', 1))
+  await caret(page, '#existing', '既存の', 0, 1)
+  // The focus is in a <strong> of the source: Ctrl+I finds no <em> to remove and does not wrap either.
+  await page.evaluate(() => window.mendTest.selectAcross('既存の', 1, '強調', 1))
   // selectionchange is dispatched asynchronously.
   await expect.poll(async () => (await state(page)).formatting.canWrap).toBe(false)
   await page.keyboard.press('ControlOrMeta+i')
@@ -134,7 +138,7 @@ test('reverting the change removes all new elements in one undo step', async ({ 
   await page.keyboard.type('Z')
   const [change] = (await state(page)).changes
   if (!change) throw new Error('no change')
-  await page.evaluate((id) => window.mendTest.editor().revertChange(id), change.recordId)
+  await page.evaluate((id) => window.mendTest.editor().revertChange(id), change.id)
   expect(await innerHtml(page, '#plain')).toBe('装飾のない普通の段落です。')
   expect((await state(page)).changes).toEqual([])
   await page.keyboard.press('ControlOrMeta+z')
@@ -154,10 +158,14 @@ test('after saving, the element is part of the file and editing goes on', async 
   const s = await state(page)
   expect(s.changes).toEqual([])
   expect(s.readOnly).toBeNull()
-  // The saved element now belongs to the source: the shortcut does not remove it, and undo cannot either.
+  // The saved element now belongs to the source: undo does not remove it; the shortcut removes it as an element of
+  // the source (P2-3), and undo puts it back.
+  await page.keyboard.press('ControlOrMeta+z')
+  expect(await innerHtml(page, '#plain')).toBe('装飾のない<strong>普通の</strong>段落です。')
   await caret(page, '#plain strong', '普通の', 0, 3)
   await expect.poll(async () => (await state(page)).formatting.active.strong).toBe('source')
   await page.keyboard.press('ControlOrMeta+b')
+  expect(await innerHtml(page, '#plain')).toBe('装飾のない普通の段落です。')
   await page.keyboard.press('ControlOrMeta+z')
   expect(await innerHtml(page, '#plain')).toBe('装飾のない<strong>普通の</strong>段落です。')
   // New formatting and typing in the saved element still work.

@@ -76,7 +76,7 @@ export function EditorScreen({
   const [previewError, setPreviewError] = useState<string | null>(null)
   const [searchOpen, setSearchOpen] = useState(false)
   const [searchFocus, setSearchFocus] = useState(0)
-  const [activeChange, setActiveChange] = useState<number | null>(null)
+  const [activeChange, setActiveChange] = useState<string | null>(null)
   const [modal, setModal] = useState<Modal | null>(null)
   const [toast, setToast] = useState<{ title: string; body: string } | null>(null)
   const [saving, setSaving] = useState(false)

@@ -73,6 +73,12 @@ export interface DocDoctype {
   readonly systemId: string
 }
 
+/** A range of the source, [start, end). */
+export interface SourceRange {
+  readonly start: number
+  readonly end: number
+}
+
 export interface DocElement {
   readonly kind: 'element'
   readonly tagName: string
@@ -81,6 +87,10 @@ export interface DocElement {
   readonly children: readonly DocNode[]
   /** Children of a <template> live here (the DOM keeps them in template.content). */
   readonly templateContent?: readonly DocNode[]
+  /** Source range of the start tag; absent when the tag is implied (or inside template content). */
+  readonly startTag?: SourceRange
+  /** Source range of the end tag; absent when the tag is implied or omitted. */
+  readonly endTag?: SourceRange
 }
 
 export interface DocText {

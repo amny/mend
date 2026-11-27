@@ -175,7 +175,7 @@ test.describe('new <br> line breaks', () => {
     await page.keyboard.press('Shift+Enter')
     const [change] = (await state(page)).changes
     if (!change) throw new Error('no change')
-    await page.evaluate((id) => window.mendTest.editor().revertChange(id), change.recordId)
+    await page.evaluate((id) => window.mendTest.editor().revertChange(id), change.id)
     expect(await innerHtml(page, 'p.lead')).toBe(LEAD)
     expect((await state(page)).changes).toEqual([])
     await page.keyboard.press('ControlOrMeta+z')

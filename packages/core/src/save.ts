@@ -1,15 +1,24 @@
 // The save pipeline (requirements 4.4): patch generation -> application -> verification -> next document.
 import { buildDocument, parseSource } from './document'
 import { lineBreakMarkup } from './encodeEdit'
-import { encodeInline, isUnchangedContent, toInlineNodes } from './inline'
+import { encodeInline, INLINE_TAGS, isUnchangedContent, toInlineNodes } from './inline'
 import type { RebasePart } from './document'
 import { applyPatches, mapOffset } from './patch'
-import type { InlineNode, InlineNodes, MendDocument, Patch, TextEdit } from './types'
+import type {
+  DocElement,
+  DocNode,
+  InlineNode,
+  InlineNodes,
+  MendDocument,
+  Patch,
+  TextEdit,
+} from './types'
 import { verifySave, type VerificationIssue } from './verify'
 
 export type SaveErrorCode =
   | 'unknown-record'
   | 'non-editable'
+  | 'non-removable'
   | 'encode-failed'
   | 'patch-failed'
   | 'verification-failed'
@@ -62,12 +71,76 @@ function injectFault(patches: readonly Patch[], doc: MendDocument): readonly Pat
   return target ? [{ start: target.start, end: target.start, text: '<b></b>' }] : patches
 }
 
+const HTML_NS = 'http://www.w3.org/1999/xhtml'
+
+/**
+ * true when the tags of an element of the source can be removed (Phase 2): an inline formatting element with both
+ * tags written in the source.
+ */
+export function isRemovableElement(el: DocElement): boolean {
+  return (
+    el.namespace === HTML_NS &&
+    (INLINE_TAGS as ReadonlySet<string>).has(el.tagName) &&
+    el.startTag !== undefined &&
+    el.endTag !== undefined &&
+    el.startTag.end > el.startTag.start &&
+    el.endTag.end > el.endTag.start
+  )
+}
+
+/** The elements of the tree whose start tag begins at `offset` (one, unless the parser cloned it). */
+function elementsAt(nodes: readonly DocNode[], offset: number): DocElement[] {
+  return nodes.flatMap((n): DocElement[] =>
+    n.kind === 'element'
+      ? [...(n.startTag?.start === offset ? [n] : []), ...elementsAt(n.children, offset)]
+      : [],
+  )
+}
+
+/** The patches that delete the tags of the elements starting at `removals` (start tag offsets). */
+function removalPatches(doc: MendDocument, removals: readonly number[]): Patch[] {
+  return [...new Set(removals)].flatMap((offset): Patch[] => {
+    const found = elementsAt(doc.tree.children, offset)
+    const [el] = found
+    if (found.length !== 1 || !el?.startTag || !el.endTag || !isRemovableElement(el)) {
+      throw new Error(`Mend: the element at source offset ${offset} cannot be removed`)
+    }
+    return [
+      { start: el.startTag.start, end: el.startTag.end, text: '' },
+      { start: el.endTag.start, end: el.endTag.end, text: '' },
+    ]
+  })
+}
+
+/** Folds an insertion at the start of a removed tag into the tag's patch (two patches cannot share an offset). */
+function foldInsertions(tagPatches: readonly Patch[], textPatches: readonly Patch[]): Patch[] {
+  const folded = new Set<Patch>()
+  const tags = tagPatches.map((t) => {
+    const ins = textPatches.find((p) => p.start === p.end && p.start === t.start)
+    if (!ins) return t
+    folded.add(ins)
+    return { ...t, text: ins.text + t.text }
+  })
+  return [...textPatches.filter((p) => !folded.has(p)), ...tags]
+}
+
+/**
+ * @param removals  start tag offsets of elements of the source whose tags are removed (their children stay)
+ */
 export function prepareSave(
   doc: MendDocument,
   edits: readonly TextEdit[],
   options: SaveOptions = {},
+  removals: readonly number[] = [],
 ): SaveResult {
   const latest = new Map(edits.map((e) => [e.recordId, e]))
+  let tagPatches: Patch[]
+  try {
+    tagPatches = removalPatches(doc, removals)
+  } catch (error: unknown) {
+    return fail('non-removable', describeError(error))
+  }
+  const removed = new Set(removals)
 
   const patches: Patch[] = []
   const expectedValues = new Map<number, InlineNodes>()
@@ -93,7 +166,8 @@ export function prepareSave(
     }
   }
 
-  const finalPatches = options.fault ? injectFault(patches, doc) : patches
+  const allPatches = foldInsertions(tagPatches, patches)
+  const finalPatches = options.fault ? injectFault(allPatches, doc) : allPatches
   let source: string
   try {
     source = applyPatches(doc.source, finalPatches)
@@ -102,7 +176,7 @@ export function prepareSave(
   }
 
   const parsed = parseSource(source)
-  const verification = verifySave(doc, source, expectedValues, finalPatches, parsed)
+  const verification = verifySave(doc, source, expectedValues, finalPatches, parsed, removed)
   if (!verification.ok) {
     return fail(
       'verification-failed',
@@ -122,19 +196,22 @@ export function prepareSave(
           const content = expectedValues.get(id) ?? [{ kind: 'text', value: record.value }]
           const [only] = content
           if (content.length === 1 && only?.kind === 'text') {
-            return only?.kind === 'text' && only.value === ''
+            return only.value === ''
               ? [{ kind: 'virtual', anchor: mapOffset(finalPatches, record.start) }]
-              : undefined
+              : [{ kind: 'text', value: only.value }]
           }
           // Emptied texts stay as virtual nodes (also inside new elements); everything else is a new node.
           const toPart = (n: InlineNode): RebasePart =>
-            n.kind === 'text' && n.value === ''
-              ? { kind: 'virtual' }
+            n.kind === 'text'
+              ? n.value === ''
+                ? { kind: 'virtual' }
+                : { kind: 'text', value: n.value }
               : n.kind === 'element'
                 ? { kind: 'node', children: n.children.map(toPart) }
                 : { kind: 'node' }
           return content.map(toPart)
         },
+        removed: (el) => el.startTag !== undefined && removed.has(el.startTag.start),
       },
       parsed,
     )

@@ -51,6 +51,17 @@ const toDocNode = (n: InlineNode, base: DocText): DocNode =>
           attrs: n.attrs,
           children: n.children.map((c) => toDocNode(c, INNER_TEXT)),
         }
+/** Joins adjacent texts: the parser makes one text node of them (e.g. around removed tags). */
+const mergeTexts = (nodes: readonly DocNode[]): DocNode[] =>
+  nodes.reduce<DocNode[]>((out, n) => {
+    const last = out[out.length - 1]
+    if (n.kind === 'text' && last?.kind === 'text') {
+      out[out.length - 1] = { ...last, value: last.value + n.value }
+    } else {
+      out.push(n)
+    }
+    return out
+  }, [])
 const ROOT_PATH = '(document)'
 const SKIPPED_PATH_TAGS = new Set(['html', 'body'])
 
@@ -119,6 +130,8 @@ function checkOutsidePatches(
  * @param expectedValues  record id -> expected content of edited records (an empty text = text node removed; new
  *                        <br>s and inline elements are expected as new nodes)
  * @param parsed          optional parse of newSource to reuse
+ * @param removed         start tag offsets of elements whose tags were removed (their children are expected in
+ *                        their place)
  */
 export function verifySave(
   original: MendDocument,
@@ -126,6 +139,7 @@ export function verifySave(
   expectedValues: ReadonlyMap<number, InlineNodes>,
   patches: readonly Patch[],
   parsed: ParsedSource = parseSource(newSource),
+  removed: ReadonlySet<number> = new Set(),
 ): VerificationResult {
   const issues: VerificationIssue[] = []
   const push = (issue: VerificationIssue): void => {
@@ -155,6 +169,9 @@ export function verifySave(
   }
 
   const expectedNodes = (n: DocNode): DocNode[] => {
+    if (n.kind === 'element' && n.startTag && removed.has(n.startTag.start)) {
+      return n.children.flatMap(expectedNodes)
+    }
     if (n.kind !== 'text' || n.recordId < 0) return [n]
     const record = original.records[n.recordId]
     const content = expectedValues.get(n.recordId) ?? [
@@ -170,8 +187,8 @@ export function verifySave(
     path: string,
     mapExpected: boolean,
   ): void => {
-    const e = (mapExpected ? exp.flatMap(expectedNodes) : exp).filter(present)
-    const a = act.filter(present)
+    const e = mergeTexts((mapExpected ? exp.flatMap(expectedNodes) : exp).filter(present))
+    const a = mergeTexts(act.filter(present))
     if (e.length !== a.length) {
       push({ kind: 'child-count', path, expected: String(e.length), actual: String(a.length) })
       return

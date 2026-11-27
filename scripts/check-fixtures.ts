@@ -50,7 +50,18 @@ const checks: Readonly<Record<string, readonly Check[]>> = {
     ['uses LF only', (_b, t) => !t.includes('\r')],
     [
       'contains existing inline elements, attributes and an unclosed <b>',
-      includesAll('<strong class="hl"', '<em>', '<code>', '<a href="#top">', '<b>太字</p>', '<br />'),
+      includesAll(
+        '<strong class="hl"',
+        '<em>',
+        '<code>',
+        '<a href="#top">',
+        '<b>太字</p>',
+        '<br />',
+      ),
+    ],
+    [
+      'contains an unclosed <strong> and a reference that would join across removed tags',
+      includesAll('<strong>強調</p>', 'AT&amp<em>;T</em>'),
     ],
   ],
   'scripts.html': [

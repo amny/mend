@@ -6,10 +6,11 @@ import { ShieldIcon } from './Icons'
 
 export interface ChangeListProps {
   readonly changes: readonly ChangeEntry[]
-  readonly activeId: number | null
+  /** ChangeEntry.id of the change last revealed. */
+  readonly activeId: string | null
   readonly readOnly: boolean
-  readonly onReveal: (recordId: number) => void
-  readonly onRevert: (recordId: number) => void
+  readonly onReveal: (id: string) => void
+  readonly onRevert: (id: string) => void
 }
 
 export function ChangeList({
@@ -30,16 +31,16 @@ export function ChangeList({
       ) : (
         <ul className="change-list">
           {changes.map((c) => (
-            <li key={c.recordId}>
+            <li key={c.id}>
               <div
-                className={`change${c.recordId === activeId ? ' change-active' : ''}`}
+                className={`change${c.id === activeId ? ' change-active' : ''}`}
                 role="button"
                 tabIndex={0}
-                onClick={() => onReveal(c.recordId)}
+                onClick={() => onReveal(c.id)}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter' || e.key === ' ') {
                     e.preventDefault()
-                    onReveal(c.recordId)
+                    onReveal(c.id)
                   }
                 }}
               >
@@ -52,7 +53,7 @@ export function ChangeList({
                     className="link-button"
                     onClick={(e) => {
                       e.stopPropagation()
-                      onRevert(c.recordId)
+                      onRevert(c.id)
                     }}
                   >
                     この変更を戻す

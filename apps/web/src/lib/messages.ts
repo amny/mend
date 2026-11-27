@@ -47,6 +47,7 @@ export function saveErrorMessage(error: SaveError): Message {
         body: `変更した文字を、元の表記を保ったままHTMLに書き戻せませんでした。${unchanged}`,
       }
     case 'non-editable':
+    case 'non-removable':
     case 'unknown-record':
       return {
         title: '保存を中止しました',

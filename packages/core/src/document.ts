@@ -9,6 +9,8 @@ import type {
   DocNode,
   DocText,
   DocumentMode,
+  Segment,
+  SourceRange,
   MendDocument,
   TextRecord,
   TextRecordStatus,
@@ -51,19 +53,24 @@ const HEADING_TAGS = new Set(['h1', 'h2', 'h3', 'h4', 'h5', 'h6'])
 const ASCII_WHITESPACE_ONLY = /^[ \t\n\f\r]*$/
 
 /**
- * What an old text node became in the new tree: new nodes (text, <br>, inline elements) and virtual (emptied) text
- * nodes. A virtual part without `anchor` sits next to a new node and is anchored at its edge (or, alone in a new
- * element, right after its start tag). `children` describes the children of a new element the same way.
+ * What an old text node became in the new tree: texts, other new nodes (<br>, inline elements) and virtual
+ * (emptied) text nodes. A virtual part without `anchor` sits next to a new node of the same old text and is anchored
+ * at its edge (or, alone in a new element, right after its start tag). `children` describes the children of a new
+ * element the same way. Texts that end up next to each other were parsed as one text node and are split again at
+ * their old boundaries, one record each.
  */
 export type RebasePart =
+  | { readonly kind: 'text'; readonly value: string }
   | { readonly kind: 'node'; readonly children?: readonly RebasePart[] }
   | { readonly kind: 'virtual'; readonly anchor?: number }
 
 /** Old-tree counterpart used when rebuilding after a save, to keep emptied text nodes as virtual nodes. */
 export interface RebaseContext {
   readonly oldChildren: readonly DocNode[]
-  /** The parts an old text node became, or undefined when it is one new node as before. */
+  /** The parts an old text node became, or undefined when it is one text with its old value. */
   readonly expand: (oldRecordId: number) => readonly RebasePart[] | undefined
+  /** true for an old element whose tags were removed (its children moved up into its parent). */
+  readonly removed?: (oldElement: DocElement) => boolean
 }
 
 interface WalkContext {
@@ -71,6 +78,15 @@ interface WalkContext {
   readonly preformatted: boolean
   readonly ancestors: readonly AncestorInfo[]
 }
+
+const statusOf = (value: string, ctx: WalkContext, mapped: boolean): TextRecordStatus =>
+  ctx.excluded
+    ? 'excluded-context'
+    : ASCII_WHITESPACE_ONLY.test(value)
+      ? 'whitespace'
+      : mapped
+        ? 'editable'
+        : 'mapping-mismatch'
 
 const leadingNewlineLength = (source: string, at: number): number =>
   source.startsWith('\r\n', at) ? 2 : source[at] === '\n' || source[at] === '\r' ? 1 : 0
@@ -97,6 +113,32 @@ function toAttributes(el: P5Element): readonly DocAttribute[] {
     ...(a.namespace !== undefined ? { namespace: a.namespace } : {}),
     ...(a.prefix !== undefined ? { prefix: a.prefix } : {}),
   }))
+}
+
+type P5Location = NonNullable<P5Element['sourceCodeLocation']>
+
+const tagRanges = (
+  loc: P5Location | null | undefined,
+): { startTag?: SourceRange; endTag?: SourceRange } => ({
+  ...(loc?.startTag
+    ? { startTag: { start: loc.startTag.startOffset, end: loc.startTag.endOffset } }
+    : {}),
+  ...(loc?.endTag ? { endTag: { start: loc.endTag.startOffset, end: loc.endTag.endOffset } } : {}),
+})
+
+/** The segments of [from, to) of a text, re-based to start at 0 (identity runs may be cut). */
+function sliceSegments(segments: readonly Segment[], from: number, to: number): Segment[] {
+  return segments.flatMap((g): Segment[] => {
+    const a = Math.max(g.domStart, from)
+    const b = Math.min(g.domEnd, to)
+    if (a >= b) return []
+    if (g.atomic && (a !== g.domStart || b !== g.domEnd)) {
+      throw new Error('Mend: rebase failed: a text boundary falls inside a character reference')
+    }
+    const srcStart = g.atomic ? g.srcStart : g.srcStart + (a - g.domStart)
+    const srcEnd = g.atomic ? g.srcEnd : g.srcStart + (b - g.domStart)
+    return [{ domStart: a - from, domEnd: b - from, srcStart, srcEnd, atomic: g.atomic }]
+  })
 }
 
 export type ParsedSource = DefaultTreeAdapterMap['document']
@@ -132,12 +174,16 @@ export function buildDocument(
     return id
   }
 
+  /**
+   * Converts a text node. `pieces` (the old texts it was made of, in order) splits it into one record per piece.
+   */
   function convertText(
     node: P5Text,
     parent: P5ParentNode,
     index: number,
     ctx: WalkContext,
-  ): DocText {
+    pieces?: readonly string[],
+  ): DocText[] {
     const loc = node.sourceCodeLocation
     const label = buildLabel(lastHeading, ctx.ancestors)
     const base = { preformatted: ctx.preformatted, label, virtual: false }
@@ -151,7 +197,7 @@ export function buildDocument(
         status: 'mapping-mismatch',
         leadingNewlineDropped: false,
       })
-      return { kind: 'text', value: node.value, recordId: id }
+      return [{ kind: 'text', value: node.value, recordId: id }]
     }
     const parentStartTagEnd =
       isElement(parent) && NEWLINE_DROPPING_TAGS.has(parent.tagName) && index === 0
@@ -163,23 +209,41 @@ export function buildDocument(
     const start = loc.startOffset + ignoredNewline
     const decoded = decodeText(source.slice(start, loc.endOffset), start)
     const mapped = decoded.value === node.value && !decoded.markup
-    const status: TextRecordStatus = ctx.excluded
-      ? 'excluded-context'
-      : ASCII_WHITESPACE_ONLY.test(node.value)
-        ? 'whitespace'
-        : mapped
-          ? 'editable'
-          : 'mapping-mismatch'
-    const id = addRecord({
-      ...base,
-      value: node.value,
-      start,
-      end: loc.endOffset,
-      segments: mapped ? decoded.segments : [],
-      status,
-      leadingNewlineDropped: parentStartTagEnd === start,
+    if (pieces === undefined || pieces.length <= 1) {
+      const id = addRecord({
+        ...base,
+        value: node.value,
+        start,
+        end: loc.endOffset,
+        segments: mapped ? decoded.segments : [],
+        status: statusOf(node.value, ctx, mapped),
+        leadingNewlineDropped: parentStartTagEnd === start,
+      })
+      return [{ kind: 'text', value: node.value, recordId: id }]
+    }
+    // Texts that were separate nodes before (e.g. around removed tags) are one node now: one record per old text.
+    if (!mapped || pieces.join('') !== node.value) {
+      throw new Error('Mend: rebase failed: merged text does not match the texts it was made of')
+    }
+    let from = 0
+    return pieces.map((value, k): DocText => {
+      const to = from + value.length
+      const segments = sliceSegments(decoded.segments, from, to)
+      const first = segments[0]
+      const last = segments[segments.length - 1]
+      if (!first || !last) throw new Error('Mend: rebase failed: an empty piece of a merged text')
+      from = to
+      const id = addRecord({
+        ...base,
+        value,
+        start: first.srcStart,
+        end: last.srcEnd,
+        segments: segments.map((g) => ({ ...g })),
+        status: statusOf(value, ctx, true),
+        leadingNewlineDropped: k === 0 && parentStartTagEnd === first.srcStart,
+      })
+      return { kind: 'text', value, recordId: id }
     })
-    return { kind: 'text', value: node.value, recordId: id }
   }
 
   function virtualText(
@@ -228,6 +292,7 @@ export function buildDocument(
       namespace: el.namespaceURI,
       attrs: toAttributes(el),
       children,
+      ...tagRanges(el.sourceCodeLocation),
     }
     if (isTemplate(el)) {
       return { ...base, templateContent: el.content.childNodes.map(convertTemplateNode) }
@@ -261,19 +326,6 @@ export function buildDocument(
     throw new Error(`Mend: unexpected parse5 node type "${node.nodeName}"`)
   }
 
-  function convertChild(
-    node: P5ChildNode,
-    parent: P5ParentNode,
-    index: number,
-    ctx: WalkContext,
-    old: DocNode | undefined,
-    plan?: readonly RebasePart[],
-  ): DocNode {
-    if (isText(node)) return convertText(node, parent, index, ctx)
-    if (isElement(node)) return convertElement(node, ctx, old, plan)
-    return convertLeaf(node)
-  }
-
   function convertChildren(
     parent: P5ParentNode,
     ctx: WalkContext,
@@ -282,18 +334,46 @@ export function buildDocument(
     plan?: readonly RebasePart[],
   ): DocNode[] {
     const nodes = parent.childNodes
+    const convert = (
+      n: P5ChildNode,
+      i: number,
+      old?: DocNode,
+      childPlan?: readonly RebasePart[],
+    ): DocNode[] =>
+      isText(n)
+        ? convertText(n, parent, i, ctx)
+        : isElement(n)
+          ? [convertElement(n, ctx, old, childPlan)]
+          : [convertLeaf(n)]
     if (!plan && (!rebase || oldChildren === undefined)) {
-      return nodes.map((n, i) => convertChild(n, parent, i, ctx, undefined))
+      return nodes.flatMap((n, i) => convert(n, i))
     }
-    // Walk old children; emptied old text nodes become virtual nodes, split ones their lines and <br>s, everything
-    // else consumes a new node.
+    // Walk what the old children became: emptied old text nodes become virtual nodes, children of removed elements
+    // move up, runs of texts consume one new text node, and everything else consumes one new node.
+    type Item =
+      | { readonly kind: 'text'; readonly value: string }
+      | { readonly kind: 'node'; readonly old?: DocNode; readonly children?: readonly RebasePart[] }
+      | { readonly kind: 'virtual'; readonly anchor?: number; readonly side: 'end' | 'start' }
+    const fromParts = (parts: readonly RebasePart[]): Item[] =>
+      parts.map((part, k): Item =>
+        part.kind === 'virtual' ? { ...part, side: k > 0 ? 'end' : 'start' } : part,
+      )
+    const flatten = (children: readonly DocNode[]): Item[] =>
+      children.flatMap((c): Item[] => {
+        if (c.kind === 'text') {
+          return fromParts(rebase?.expand(c.recordId) ?? [{ kind: 'text', value: c.value }])
+        }
+        if (c.kind === 'element' && rebase?.removed?.(c)) return flatten(c.children)
+        return [{ kind: 'node', old: c }]
+      })
+    const items = plan ? fromParts(plan) : flatten(oldChildren ?? [])
+
     const out: DocNode[] = []
     let j = 0
-    const take = (oldChild: DocNode | undefined, childPlan?: readonly RebasePart[]): void => {
+    const next = (): P5ChildNode => {
       const node = nodes[j]
       if (!node) throw new Error('Mend: rebase failed: new tree has fewer children than expected')
-      out.push(convertChild(node, parent, out.length, ctx, oldChild, childPlan))
-      j += 1
+      return node
     }
     const edge = (node: P5ChildNode | undefined, side: 'start' | 'end'): number => {
       const loc = node?.sourceCodeLocation
@@ -306,28 +386,56 @@ export function buildDocument(
         throw new Error('Mend: rebase failed: no start tag around an emptied text')
       return end
     }
-    const place = (parts: readonly RebasePart[]): void => {
-      parts.forEach((part, k) => {
-        if (part.kind === 'node') {
-          take(undefined, part.children)
+    // Texts of one run are one text node in the new tree. Virtual texts between them (they always have an anchor:
+    // only old virtual or emptied texts sit between two texts) go after the piece they followed.
+    let run: string[] = []
+    let between: { readonly anchor: number; readonly after: number }[] = []
+    const endRun = (): void => {
+      if (run.length === 0) return
+      const node = next()
+      if (run.length > 1 && !isText(node)) {
+        throw new Error('Mend: rebase failed: texts that should have merged are not one text node')
+      }
+      const texts = isText(node) ? convertText(node, parent, j, ctx, run) : convert(node, j)
+      texts.forEach((t, k) => {
+        out.push(t)
+        between
+          .filter((b) => b.after === k)
+          .forEach((b) => out.push(virtualText(b.anchor, parent, out.length, ctx)))
+      })
+      j += 1
+      run = []
+      between = []
+    }
+    items.forEach((item, k) => {
+      if (item.kind === 'text') {
+        run.push(item.value)
+        return
+      }
+      if (item.kind === 'virtual' && run.length > 0 && item.anchor !== undefined) {
+        const following = items.slice(k + 1).find((r) => r.kind !== 'virtual')
+        if (following?.kind === 'text') {
+          between.push({ anchor: item.anchor, after: run.length - 1 })
           return
         }
-        // An emptied text: after the previous new node, or before the next one, or alone in a new element.
-        const anchor =
-          part.anchor ??
-          (k > 0 ? edge(nodes[j - 1], 'end') : nodes[j] ? edge(nodes[j], 'start') : startTagEnd())
-        out.push(virtualText(anchor, parent, out.length, ctx))
-      })
-    }
-    if (plan) {
-      place(plan)
-    } else {
-      for (const oldChild of oldChildren ?? []) {
-        const parts = oldChild.kind === 'text' ? rebase?.expand(oldChild.recordId) : undefined
-        if (parts) place(parts)
-        else take(oldChild)
       }
-    }
+      endRun()
+      if (item.kind === 'node') {
+        out.push(...convert(next(), j, item.old, item.children))
+        j += 1
+        return
+      }
+      // An emptied text: after the previous new node, or before the next one, or alone in a new element.
+      const anchor =
+        item.anchor ??
+        (item.side === 'end'
+          ? edge(nodes[j - 1], 'end')
+          : nodes[j]
+            ? edge(nodes[j], 'start')
+            : startTagEnd())
+      out.push(virtualText(anchor, parent, out.length, ctx))
+    })
+    endRun()
     if (j !== nodes.length)
       throw new Error('Mend: rebase failed: new tree has more children than expected')
     return out

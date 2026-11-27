@@ -3,8 +3,12 @@
 import {
   contentTexts,
   INLINE_TAGS,
+  isRemovableElement,
+  mapOffset,
   normalizeEditedValue,
   prepareSave as coreSave,
+  type DocElement,
+  type DocNode,
   type InlineNode,
   type InlineNodes,
   type InlineTag,
@@ -20,6 +24,7 @@ import {
   filterEntries,
   isTextEntry,
   mapNodes as mapHistoryNodes,
+  mapTargets,
   mapValues,
   record as recordEntry,
   redo as redoStep,
@@ -30,9 +35,17 @@ import {
   type HistoryEntry,
   type Part,
   type TextEntry,
+  type UnwrapEntry,
   type WrapEntry,
 } from './history'
-import { mapNodes, restoreVirtualTexts, type NewNodeKind, type NodeMap } from './mapping'
+import {
+  emptyNodeMap,
+  flattenRemoved,
+  mapNodes,
+  restoreVirtualTexts,
+  type NewNodeKind,
+  type NodeMap,
+} from './mapping'
 import { createOverlay } from './overlay'
 import { revertMutations } from './revert'
 import { changedRange, findMatches, flattenLineBreaks } from './textRange'
@@ -48,11 +61,16 @@ export type ReadOnlyReason =
   | { readonly code: 'navigated'; readonly detail: string }
 
 export interface ChangeEntry {
+  /** Unique key of the change: "text:<record id>" or "remove:<start tag offset>". */
+  readonly id: string
+  /** 'text': a text node changed (also with new <br>s and elements); 'remove': an element of the source lost its tags. */
+  readonly kind: 'text' | 'remove'
+  /** The changed text node; for 'remove', the first text node inside the element (-1 when there is none). */
   readonly recordId: number
   /** e.g. "1. 背景と目的 › .card › p" */
   readonly label: string
   readonly before: string
-  /** The current text; new <br> line breaks appear as "\n". */
+  /** The current text; new <br> line breaks appear as "\n", new elements as tags. */
   readonly after: string
 }
 
@@ -80,10 +98,11 @@ export interface FormattingState {
   /** The selection is a non-empty range inside one editable text node, so toggleFormat can add an element. */
   readonly canWrap: boolean
   /**
-   * Inline elements around the caret: 'new' ones (added in this editor and not saved) can be removed with
-   * toggleFormat; 'source' ones are part of the file.
+   * Inline elements around the caret: 'new' ones (added in this editor and not saved) and 'source' ones (part of the
+   * file, both tags written) can be removed with toggleFormat; 'fixed' ones (part of the file, e.g. without an end
+   * tag) cannot.
    */
-  readonly active: Readonly<Partial<Record<InlineTag, 'new' | 'source'>>>
+  readonly active: Readonly<Partial<Record<InlineTag, 'new' | 'source' | 'fixed'>>>
 }
 
 export type Shortcut = 'save' | 'saveAs' | 'find'
@@ -108,6 +127,8 @@ export interface PreparedSave {
   readonly values: ReadonlyMap<number, readonly string[]>
   /** New <br>s and inline elements, and the text nodes around and inside them, that this save writes. */
   readonly structure: { readonly elements: ReadonlySet<Element>; readonly texts: ReadonlySet<Text> }
+  /** Elements of the source whose tags this save removes. */
+  readonly removed: ReadonlySet<DocElement>
 }
 
 export interface MendEditor {
@@ -117,16 +138,19 @@ export interface MendEditor {
   readonly getDocument: () => MendDocument
   readonly undo: () => void
   readonly redo: () => void
-  /** E-06: puts one text node back to its saved value. Recorded in the undo history. */
-  readonly revertChange: (recordId: number) => void
   /**
-   * Phase 2: adds a new `tag` element around the selection, or removes the new `tag` element around the caret.
-   * `href` is required for 'a'. Returns false when nothing was done (e.g. the selection spans several nodes, or the
-   * element is part of the source).
+   * E-06: undoes one change of the change list (ChangeEntry.id): puts a text node back to its saved value, or puts
+   * the tags of a removed element back. Recorded in the undo history.
+   */
+  readonly revertChange: (id: string) => void
+  /**
+   * Phase 2: adds a new `tag` element around the selection, or removes the `tag` element around the caret (a new
+   * one, or one of the source with both tags written). `href` is required for 'a'. Returns false when nothing was
+   * done (e.g. the selection spans several nodes, or the element cannot be removed).
    */
   readonly toggleFormat: (tag: InlineTag, href?: string) => boolean
-  /** E-06: scrolls to a changed text node and puts the caret at the change. */
-  readonly revealChange: (recordId: number) => void
+  /** E-06: scrolls to a change (ChangeEntry.id) and puts the caret or selection at it. */
+  readonly revealChange: (id: string) => void
   /**
    * Scrolls to the element of a verification issue path (e.g. "section:nth-of-type(2) › table").
    * Returns false when the path does not resolve to an element.
@@ -227,6 +251,29 @@ function describeContent(nodes: InlineNodes): string {
     .join('')
 }
 
+/** The text of a part of the source tree (as the DOM shows it). */
+const docText = (nodes: readonly DocNode[]): string =>
+  nodes
+    .map((n) => (n.kind === 'text' ? n.value : n.kind === 'element' ? docText(n.children) : ''))
+    .join('')
+
+/** The first record inside a part of the source tree, or -1. */
+const firstRecord = (nodes: readonly DocNode[]): number => {
+  for (const n of nodes) {
+    const id = n.kind === 'text' ? n.recordId : n.kind === 'element' ? firstRecord(n.children) : -1
+    if (id >= 0) return id
+  }
+  return -1
+}
+
+/** The elements of a tree whose start tag begins at `offset`. */
+const elementsAt = (nodes: readonly DocNode[], offset: number): DocElement[] =>
+  nodes.flatMap((n): DocElement[] =>
+    n.kind === 'element'
+      ? [...(n.startTag?.start === offset ? [n] : []), ...elementsAt(n.children, offset)]
+      : [],
+  )
+
 const htmlBlobUrl = (source: string): string =>
   URL.createObjectURL(new Blob([source], { type: 'text/html;charset=utf-8' }))
 
@@ -272,12 +319,14 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
 
   // --- State (mutable only inside this closure) ---
   let mend = options.document
-  let map: NodeMap = { recordOf: new Map(), nodeOf: [], linesOf: new Map() }
+  let map: NodeMap = emptyNodeMap()
   let history: History<Text, Element> = emptyHistory()
   /** <br> elements this editor inserted (Shift+Enter) that are not in the source of truth yet. */
   let newBreaks = new Set<Element>()
   /** Inline elements this editor inserted (Phase 2) that are not in the source of truth yet. */
   let newInlines = new Set<Element>()
+  /** Elements of the source whose tags were removed (P2-3), not saved yet -> the (detached) DOM element. */
+  let removedElements = new Map<DocElement, Element>()
   let readOnly: ReadOnlyReason | null = null
   /** Record ids whose node may differ from the record value. */
   let touched = new Set<number>()
@@ -312,6 +361,7 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
   }
 
   const isNewBreak = (n: Node): boolean => newBreaks.has(n as Element)
+  const isRemoved = (d: DocElement): boolean => removedElements.has(d)
   const newKind = (n: Node): NewNodeKind =>
     newBreaks.has(n as Element) ? 'br' : newInlines.has(n as Element) ? 'inline' : undefined
   /** The text nodes of a record: its lines when split by new <br>s, else the one node. */
@@ -499,7 +549,7 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
 
   /** Rebuilds the node map after the editor changed the structure itself (new <br>s). */
   const remap = (): void => {
-    const next = mapNodes(doc, mend, false, newKind)
+    const next = mapNodes(doc, mend, false, newKind, isRemoved)
     if (next.ok) {
       map = next.map
       return
@@ -561,7 +611,7 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
       }
       discardOwnRecords()
       // Make sure the guard really restored the structure; otherwise stop editing (requirements 6.1).
-      const check = mapNodes(doc, mend, false, newKind)
+      const check = mapNodes(doc, mend, false, newKind, isRemoved)
       if (!check.ok) {
         setReadOnly({
           code: 'guard-failed',
@@ -646,6 +696,73 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
     }
   }
 
+  /**
+   * The DOM nodes the children of an element of the source take while its tags are removed: from the node of its
+   * first child to the node of its last child (with the new elements and texts of that child's record). undefined
+   * when a child has no DOM node (e.g. a comment): such elements are never removed.
+   */
+  const childNodesOf = (target: DocElement): ChildNode[] | undefined => {
+    const kids = flattenRemoved(target.children, isRemoved)
+    const nodeOf = (d: DocNode | undefined, last: boolean): ChildNode | undefined => {
+      if (d?.kind === 'text') {
+        const lines = linesOfRecord(d.recordId)
+        return last ? lines[lines.length - 1] : lines[0]
+      }
+      return d?.kind === 'element' ? map.domOf.get(d) : undefined
+    }
+    if (kids.some((d) => d.kind !== 'text' && d.kind !== 'element')) return undefined
+    const first = nodeOf(kids[0], false)
+    const last = nodeOf(kids[kids.length - 1], true)
+    if (!first || !last || first.parentNode !== last.parentNode) return undefined
+    const out: ChildNode[] = []
+    for (let n: ChildNode | null = first; n; n = n.nextSibling) {
+      out.push(n)
+      if (n === last) return out
+    }
+    return undefined
+  }
+
+  /** Removes (`remove`) the tags of an element of the source, or puts them back. */
+  const applyUnwrap = (e: UnwrapEntry<Element>, remove: boolean): void => {
+    let nodes: ChildNode[]
+    if (remove) {
+      nodes = Array.from(e.element.childNodes)
+      e.element.replaceWith(...nodes)
+      removedElements = new Map([...removedElements, [e.target, e.element]])
+    } else {
+      const children = childNodesOf(e.target)
+      const first = children?.[0]
+      if (!children || !first) {
+        setReadOnly({
+          code: 'guard-failed',
+          detail: `the children of a removed <${e.target.tagName}> were not found`,
+        })
+        return
+      }
+      first.before(e.element)
+      e.element.append(...children)
+      removedElements = new Map([...removedElements].filter(([d]) => d !== e.target))
+      nodes = [e.element]
+    }
+    discardOwnRecords()
+    const touchedText = nodes.find(isText)
+    if (touchedText) markTouched(touchedText)
+    remap()
+    const sel = selection()
+    const first = nodes[0]
+    const last = nodes[nodes.length - 1]
+    const parent = first?.parentNode
+    if (!sel || !first || !last || !parent) return
+    // Select the texts (like removing a new element), or the nodes when they do not start and end with a text.
+    if (isText(first) && isText(last)) {
+      sel.setBaseAndExtent(first, 0, last, last.data.length)
+      return
+    }
+    const index = (n: ChildNode): number =>
+      Array.prototype.indexOf.call(parent.childNodes, n) as number
+    sel.setBaseAndExtent(parent, index(first), parent, index(last) + 1)
+  }
+
   const applyText = (e: TextEntry<Text>, forward: boolean): void => {
     const [from, to] = forward ? [e.before, e.after] : [e.after, e.before]
     writeText(e.node, to)
@@ -663,6 +780,7 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
     }
     if (isTextEntry(e)) applyText(e, forward)
     else if (e.kind === 'wrap') applyWrap(e, forward === e.inserted)
+    else if (e.kind === 'unwrap') applyUnwrap(e, forward === e.removed)
     else applyBreak(e, forward === e.inserted)
     const focus = selection()?.focusNode
     const el = focus?.nodeType === Node.ELEMENT_NODE ? (focus as Element) : focus?.parentElement
@@ -795,6 +913,23 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
     return true
   }
 
+  /** Removes the tags of an element of the source (P2-3); its children take its place. */
+  const removeSourceElement = (element: Element): boolean => {
+    const target = map.elementOf.get(element)
+    if (!target || !isRemovableElement(target) || element.childNodes.length === 0) return false
+    if (!childNodesOf(target)) return false
+    const entry: UnwrapEntry<Element> = {
+      kind: 'unwrap',
+      removed: true,
+      element,
+      target,
+      time: Date.now(),
+    }
+    applyUnwrap(entry, true)
+    commit(entry)
+    return true
+  }
+
   const toggleFormat = (tag: InlineTag, href?: string): boolean => {
     if (readOnly !== null || composing) return false
     flush()
@@ -803,8 +938,8 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
     if (!sel || !isEditableText(focus)) return false
     const around = focus.parentElement?.closest(tag)
     if (around) {
-      // Removing an element of the source is a different operation (P2-3); a new <a> inside an <a> is never made.
-      return newInlines.has(around) ? unwrap(around) : false
+      // A new <a> inside an <a> is never made.
+      return newInlines.has(around) ? unwrap(around) : removeSourceElement(around)
     }
     const node = selectedText()
     if (!node || node !== focus || sel.isCollapsed || placeholders.has(node)) return false
@@ -991,10 +1126,28 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
   }
 
   // --- Highlights (V-04): Highlight API + adoptedStyleSheets (attachDocument), no DOM nodes added ---
+  /** The removed element of a change id "remove:<offset>". */
+  const removedTarget = (id: string): DocElement | undefined => {
+    if (!id.startsWith('remove:')) return undefined
+    const offset = Number(id.slice('remove:'.length))
+    return [...removedElements.keys()].find((d) => d.startTag?.start === offset)
+  }
+
   const updateHighlights = (changes: readonly ChangeEntry[]): void => {
     // While the document is being loaded again, the old one is no longer displayed.
     if (frame.contentDocument !== doc) return
     const ranges = changes.flatMap((c) => {
+      if (c.kind === 'remove') {
+        const target = removedTarget(c.id)
+        const nodes = target ? childNodesOf(target) : undefined
+        const first = nodes?.[0]
+        const last = nodes?.[nodes.length - 1]
+        if (!first || !last || first.ownerDocument !== doc) return []
+        const range = doc.createRange()
+        range.setStartBefore(first)
+        range.setEndAfter(last)
+        return [range]
+      }
       const lines = map.linesOf.get(c.recordId)
       if (lines) {
         // Split by new <br>s: every line is part of the change.
@@ -1094,6 +1247,8 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
       if (content.length === 0 || !rec || !isChanged(content, rec)) continue
       stillTouched.add(id)
       changes.push({
+        id: `text:${id}`,
+        kind: 'text',
         recordId: id,
         label: rec.label,
         before: rec.value,
@@ -1101,18 +1256,40 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
       })
     }
     touched = stillTouched
-    return changes
+    const removals = [...removedElements.keys()].map((target): ChangeEntry => {
+      const recordId = firstRecord(target.children)
+      const text = docText(target.children)
+      return {
+        id: `remove:${target.startTag?.start ?? -1}`,
+        kind: 'remove',
+        recordId,
+        label: mend.records[recordId]?.label ?? '',
+        before: `<${target.tagName}>${text}</${target.tagName}>`,
+        after: text,
+      }
+    })
+    // Document order: by source position.
+    const position = (c: ChangeEntry): number =>
+      c.kind === 'remove'
+        ? Number(c.id.slice('remove:'.length))
+        : (mend.records[c.recordId]?.start ?? 0)
+    return [...changes, ...removals].sort((a, b) => position(a) - position(b))
   }
 
   const formattingInfo = (): FormattingState => {
     const sel = selection()
     const focus = sel?.focusNode
     if (!sel || readOnly !== null || !isEditableText(focus)) return NO_FORMATTING
-    const active: Partial<Record<InlineTag, 'new' | 'source'>> = {}
+    const active: Partial<Record<InlineTag, 'new' | 'source' | 'fixed'>> = {}
     for (let el = focus.parentElement; el; el = el.parentElement) {
       const tag = el.localName
       if (isInlineTag(tag) && active[tag] === undefined) {
-        active[tag] = newInlines.has(el) ? 'new' : 'source'
+        const target = map.elementOf.get(el)
+        active[tag] = newInlines.has(el)
+          ? 'new'
+          : target && isRemovableElement(target)
+            ? 'source'
+            : 'fixed'
       }
     }
     const node = selectedText()
@@ -1309,7 +1486,28 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
     }
     // After inserting: an empty line after a <br> gets its placeholder from its position.
     carried.forEach(([from, to]) => writeText(to, textValue(from)))
-    const next = mapNodes(doc, mend, false, newKind)
+    // Elements of the source: the loaded ones take the place of the old ones; unsaved removals are done again.
+    const sourceMap = new Map<Element, Element>()
+    oldMap.elementOf.forEach((d, el) => {
+      const loaded = fresh.map.domOf.get(d)
+      if (loaded) sourceMap.set(el, loaded)
+    })
+    const oldRemoved = removedElements
+    removedElements = new Map()
+    for (const [d, el] of oldRemoved) {
+      const loaded = fresh.map.domOf.get(d)
+      if (!loaded) {
+        attachDocument()
+        stopAfterNavigation(
+          `a removed <${d.tagName}> was not found after loading the document again`,
+        )
+        return
+      }
+      sourceMap.set(el, loaded)
+      loaded.replaceWith(...Array.from(loaded.childNodes))
+      removedElements.set(d, loaded)
+    }
+    const next = mapNodes(doc, mend, false, newKind, isRemoved)
     if (!next.ok) {
       attachDocument()
       stopAfterNavigation(
@@ -1320,7 +1518,7 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
     const moved = mapHistoryNodes(
       history,
       (node) => textMap.get(node),
-      (el) => elementMap.get(el),
+      (el) => elementMap.get(el) ?? sourceMap.get(el),
     )
     if (!moved) console.warn('Mend: cleared the undo history: a node was not found after reloading')
     history = moved ?? emptyHistory()
@@ -1365,7 +1563,25 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
     undo,
     redo,
     toggleFormat,
-    revertChange: (recordId) => {
+    revertChange: (changeId) => {
+      if (readOnly !== null || composing) return
+      const target = removedTarget(changeId)
+      const element = target ? removedElements.get(target) : undefined
+      if (target && element) {
+        flush()
+        const entry: UnwrapEntry<Element> = {
+          kind: 'unwrap',
+          removed: false,
+          element,
+          target,
+          time: Date.now(),
+        }
+        applyEntry(entry, true)
+        commit(entry)
+        return
+      }
+      if (!changeId.startsWith('text:')) return
+      const recordId = Number(changeId.slice('text:'.length))
       const node = map.nodeOf[recordId]
       const rec = mend.records[recordId]
       if (!node || !rec || readOnly !== null) return
@@ -1430,7 +1646,23 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
       )
       return true
     },
-    revealChange: (recordId) => {
+    revealChange: (changeId) => {
+      const target = removedTarget(changeId)
+      if (target) {
+        const nodes = childNodesOf(target)
+        const first = nodes?.[0]
+        const last = nodes?.[nodes.length - 1]
+        const parent = first?.parentNode
+        if (!first || !last || !parent) return
+        first.parentElement?.scrollIntoView({ block: 'center', inline: 'nearest' })
+        win.focus()
+        const index = (n: ChildNode): number =>
+          Array.prototype.indexOf.call(parent.childNodes, n) as number
+        selection()?.setBaseAndExtent(parent, index(first), parent, index(last) + 1)
+        return
+      }
+      if (!changeId.startsWith('text:')) return
+      const recordId = Number(changeId.slice('text:'.length))
       const node = map.nodeOf[recordId]
       const rec = mend.records[recordId]
       if (!node || !rec) return
@@ -1477,11 +1709,14 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
           newElementsOf(id).forEach((el) => elements.add(el))
         }
       }
+      const removed = new Set(removedElements.keys())
+      const removals = [...removed].flatMap((d) => (d.startTag ? [d.startTag.start] : []))
       return {
-        result: coreSave(mend, edits, saveOptions),
+        result: coreSave(mend, edits, saveOptions, removals),
         document: mend,
         values,
         structure: { elements, texts },
+        removed,
       }
     },
     commitSave: (prepared) => {
@@ -1525,6 +1760,8 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
       const { elements: saved, texts: savedTexts } = prepared.structure
       history = filterEntries(history, (part) => {
         if (isTextEntry(part)) return !savedTexts.has(part.node)
+        // Unwrap entries are handled with the elements of the source below.
+        if (part.kind === 'unwrap') return true
         if (part.kind === 'wrap') {
           return (
             ![part.left, part.inner, part.right].some((t) => savedTexts.has(t)) &&
@@ -1535,12 +1772,28 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
       })
       newBreaks = new Set([...newBreaks].filter((br) => !saved.has(br)))
       newInlines = new Set([...newInlines].filter((el) => !saved.has(el)))
+      // 2c. Saved removals are part of the source too. Elements of the old tree are found again in the new one by the
+      // position of their start tag (an element removed while the file was being written stays removed).
+      const translate = (d: DocElement): DocElement | undefined => {
+        if (prepared.removed.has(d) || !d.startTag) return undefined
+        const offset = mapOffset(result.patches, d.startTag.start)
+        const found = elementsAt(result.document.tree.children, offset)
+        const [only] = found
+        return found.length === 1 && only?.tagName === d.tagName ? only : undefined
+      }
+      history = mapTargets(history, translate)
+      removedElements = new Map(
+        [...removedElements].flatMap(([d, el]): [DocElement, Element][] => {
+          const next = translate(d)
+          return next ? [[next, el]] : []
+        }),
+      )
       // 3. Rebuild the node map against the new source of truth (S-05).
       const nodes = [...touched].flatMap((id) => linesOfRecord(id))
-      const next = mapNodes(doc, result.document, false, newKind)
+      const next = mapNodes(doc, result.document, false, newKind, isRemoved)
       mend = result.document
       if (!next.ok) {
-        map = { recordOf: new Map(), nodeOf: [], linesOf: new Map() }
+        map = emptyNodeMap()
         setReadOnly({
           code: 'resync-failed',
           detail: `${next.mismatch.reason} at ${next.mismatch.path}`,

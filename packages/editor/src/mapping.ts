@@ -1,5 +1,5 @@
 // Walks the iframe DOM and the core document tree in parallel and pairs text nodes with records (requirements 5.2).
-import type { DocNode, MendDocument } from '@mend/core'
+import type { DocElement, DocNode, MendDocument } from '@mend/core'
 
 export interface NodeMap {
   /**
@@ -14,7 +14,27 @@ export interface NodeMap {
    * elements only. Called "lines" for the <br> case.
    */
   readonly linesOf: ReadonlyMap<number, readonly Text[]>
+  /** Element of the DOM -> element of the source (elements whose tags were removed are not in the DOM). */
+  readonly elementOf: ReadonlyMap<Element, DocElement>
+  readonly domOf: ReadonlyMap<DocElement, Element>
 }
+
+export const emptyNodeMap = (): NodeMap => ({
+  recordOf: new Map(),
+  nodeOf: [],
+  linesOf: new Map(),
+  elementOf: new Map(),
+  domOf: new Map(),
+})
+
+/** The children of the source in the DOM: those of elements whose tags were removed are in their place. */
+export const flattenRemoved = (
+  children: readonly DocNode[],
+  removed: (d: DocElement) => boolean,
+): DocNode[] =>
+  children.flatMap((d) =>
+    d.kind === 'element' && removed(d) ? flattenRemoved(d.children, removed) : [d],
+  )
 
 /** What the editor inserted: a new <br> or a new inline element (Phase 2); undefined for anything else. */
 export type NewNodeKind = 'br' | 'inline' | undefined
@@ -57,10 +77,14 @@ export function mapNodes(
    * inline element holds a text node, then any number of (new element, text node) pairs.
    */
   newKind: (node: Node) => NewNodeKind = () => undefined,
+  /** Elements of the source whose tags the editor removed (P2-3): their children are in their place. */
+  removed: (d: DocElement) => boolean = () => false,
 ): MappingResult {
   const recordOf = new Map<Text, number>()
   const nodeOf: (Text | undefined)[] = new Array<Text | undefined>(mend.records.length)
   const linesOf = new Map<number, readonly Text[]>()
+  const elementOf = new Map<Element, DocElement>()
+  const domOf = new Map<DocElement, Element>()
 
   /** Collects the text nodes inside a new inline element (they belong to the record of the text it was made from). */
   const collectInline = (el: Element, id: number, lines: Text[], path: string): void => {
@@ -84,7 +108,8 @@ export function mapNodes(
     }
   }
 
-  const walk = (domParent: Node, docChildren: readonly DocNode[], path: string): void => {
+  const walk = (domParent: Node, sourceChildren: readonly DocNode[], path: string): void => {
+    const docChildren = flattenRemoved(sourceChildren, removed)
     const domChildren = domParent.childNodes
     if (domChildren.length < docChildren.length) {
       throw new Mismatch(
@@ -133,6 +158,8 @@ export function mapNodes(
           if (el.localName !== d.tagName || el.namespaceURI !== d.namespace) {
             throw new Mismatch(here, `expected <${d.tagName}>, found ${describeDom(n)}`)
           }
+          elementOf.set(el, d)
+          domOf.set(d, el)
           walk(el, d.children, here)
           return
         }
@@ -164,14 +191,15 @@ export function mapNodes(
     }
     throw error
   }
-  return { ok: true, map: { recordOf, nodeOf, linesOf } }
+  return { ok: true, map: { recordOf, nodeOf, linesOf, elementOf, domOf } }
 }
 
 /**
- * Puts back the empty text nodes of virtual records (emptied and saved) into a freshly loaded document: the source
- * has no text there, but the editor's tree and history still refer to the node (requirements 5.1, reload).
- * Inserts only empty text nodes, never elements or attributes. Stops at the first structural difference and
- * leaves the report to mapNodes.
+ * Puts back the text nodes of the editor's tree into a freshly loaded document (requirements 5.1, reload): empty
+ * text nodes of virtual records (emptied and saved: the source has no text there), and the boundaries of texts that
+ * were separate nodes before a save joined them (e.g. around removed tags). The editor's tree and history still refer
+ * to those nodes. Inserts and splits text nodes only, never elements or attributes. Stops at the first structural
+ * difference and leaves the report to mapNodes.
  */
 export function restoreVirtualTexts(doc: Document, mend: MendDocument): void {
   const walk = (domParent: Node, docChildren: readonly DocNode[]): void => {
@@ -179,6 +207,12 @@ export function restoreVirtualTexts(doc: Document, mend: MendDocument): void {
       if (d.kind === 'text') {
         if (d.recordId >= 0 && mend.records[d.recordId]?.virtual) {
           domParent.insertBefore(doc.createTextNode(''), domParent.childNodes[i] ?? null)
+          return
+        }
+        const n = domParent.childNodes[i]
+        const t = n?.nodeType === Node.TEXT_NODE ? (n as Text) : undefined
+        if (t && d.value !== '' && t.data !== d.value && t.data.startsWith(d.value)) {
+          t.splitText(d.value.length)
         }
         return
       }

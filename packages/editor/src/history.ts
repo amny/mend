@@ -1,5 +1,6 @@
 // Undo/redo history (requirements 5.8, E-04). Pure data: entries hold a node key and the values before/after,
 // never source offsets, so the history survives saves (S-05).
+import type { DocElement } from '@mend/core'
 
 /** How a text entry was made. Only consecutive 'typing' entries on the same node are merged. */
 export type EntryKind = 'typing' | 'ime' | 'paste' | 'revert'
@@ -48,18 +49,29 @@ export interface WrapEntry<N, B> {
   readonly time: number
 }
 
-/** Several changes undone and redone as one step (e.g. reverting a text that has line breaks). Applied in order. */
-export interface GroupEntry<N, B> {
-  readonly kind: 'group'
-  readonly entries: readonly (TextEntry<N> | BreakEntry<N, B> | WrapEntry<N, B>)[]
+/**
+ * An element of the source lost its tags (`removed`) or got them back (Phase 2, P2-3). Removed: its children took
+ * its place in its parent. `target` is the element in the source of truth; the node map finds its children.
+ */
+export interface UnwrapEntry<B> {
+  readonly kind: 'unwrap'
+  readonly removed: boolean
+  readonly element: B
+  readonly target: DocElement
   readonly time: number
 }
 
-export type HistoryEntry<N, B = never> =
-  TextEntry<N> | BreakEntry<N, B> | WrapEntry<N, B> | GroupEntry<N, B>
+/** Several changes undone and redone as one step (e.g. reverting a text that has line breaks). Applied in order. */
+export interface GroupEntry<N, B> {
+  readonly kind: 'group'
+  readonly entries: readonly Part<N, B>[]
+  readonly time: number
+}
+
+export type HistoryEntry<N, B = never> = Part<N, B> | GroupEntry<N, B>
 
 export const isTextEntry = <N, B>(e: HistoryEntry<N, B>): e is TextEntry<N> =>
-  e.kind !== 'break' && e.kind !== 'wrap' && e.kind !== 'group'
+  e.kind !== 'break' && e.kind !== 'wrap' && e.kind !== 'unwrap' && e.kind !== 'group'
 
 export interface History<N, B = never> {
   readonly undo: readonly HistoryEntry<N, B>[]
@@ -128,7 +140,7 @@ export function redo<N, B>(history: History<N, B>): Step<N, B> | undefined {
   }
 }
 
-export type Part<N, B> = TextEntry<N> | BreakEntry<N, B> | WrapEntry<N, B>
+export type Part<N, B> = TextEntry<N> | BreakEntry<N, B> | WrapEntry<N, B> | UnwrapEntry<B>
 
 /** Rewrites every entry part; undefined from `fn` drops the entry (a group is dropped as a whole). */
 function mapEntries<N, B, M, C>(
@@ -174,8 +186,23 @@ export function filterEntries<N, B>(
 }
 
 /**
+ * Rewrites the source element of every unwrap entry (used after saving: the source of truth has new elements).
+ * undefined from `fn` drops the entry (a group is dropped as a whole).
+ */
+export function mapTargets<N, B>(
+  history: History<N, B>,
+  fn: (target: DocElement) => DocElement | undefined,
+): History<N, B> {
+  return mapEntries(history, (part) => {
+    if (part.kind !== 'unwrap') return part
+    const target = fn(part.target)
+    return target ? { ...part, target } : undefined
+  })
+}
+
+/**
  * Moves every entry to other node keys (used when the editing document was loaded again, requirements 5.1).
- * `br` maps every new element (<br>s and inline elements).
+ * `br` maps every element (new <br>s and inline elements, and elements of the source whose tags were removed).
  * Returns undefined when some node has no counterpart, so the caller can decide what to drop.
  */
 export function mapNodes<N, B, M, C>(
@@ -189,6 +216,11 @@ export function mapNodes<N, B, M, C>(
       const node = text(part.node)
       if (node === undefined) missing = true
       return node === undefined ? undefined : { ...part, node }
+    }
+    if (part.kind === 'unwrap') {
+      const element = br(part.element)
+      if (element === undefined) missing = true
+      return element === undefined ? undefined : { ...part, element }
     }
     if (part.kind === 'wrap') {
       const left = text(part.left)
