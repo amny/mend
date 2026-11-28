@@ -14,7 +14,8 @@ export {
   toInlineNodes,
   type EncodeInlineResult,
 } from './inline'
-export { applyPatches, mapOffset } from './patch'
+export { applyPatches, composePatches, mapOffset } from './patch'
+export { BLOCK_TAGS, instanceKey, isBlockCandidate } from './blocks'
 export {
   verifySave,
   type VerificationIssue,

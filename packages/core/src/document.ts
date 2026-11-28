@@ -119,9 +119,22 @@ type P5Location = NonNullable<P5Element['sourceCodeLocation']>
 
 const tagRanges = (
   loc: P5Location | null | undefined,
-): { startTag?: SourceRange; endTag?: SourceRange } => ({
+  el: P5Element,
+): {
+  startTag?: SourceRange
+  endTag?: SourceRange
+  attrRanges?: readonly (SourceRange | undefined)[]
+} => ({
   ...(loc?.startTag
-    ? { startTag: { start: loc.startTag.startOffset, end: loc.startTag.endOffset } }
+    ? {
+        startTag: { start: loc.startTag.startOffset, end: loc.startTag.endOffset },
+        attrRanges: el.attrs.map((a) => {
+          // parse5 keys the locations by the name as written (lowercased), before adjusting SVG/MathML names.
+          const name = a.prefix ? `${a.prefix}:${a.name}` : a.name
+          const r = loc.attrs?.[name] ?? loc.attrs?.[name.toLowerCase()]
+          return r ? { start: r.startOffset, end: r.endOffset } : undefined
+        }),
+      }
     : {}),
   ...(loc?.endTag ? { endTag: { start: loc.endTag.startOffset, end: loc.endTag.endOffset } } : {}),
 })
@@ -292,7 +305,7 @@ export function buildDocument(
       namespace: el.namespaceURI,
       attrs: toAttributes(el),
       children,
-      ...tagRanges(el.sourceCodeLocation),
+      ...tagRanges(el.sourceCodeLocation, el),
     }
     if (isTemplate(el)) {
       return { ...base, templateContent: el.content.childNodes.map(convertTemplateNode) }

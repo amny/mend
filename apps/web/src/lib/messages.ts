@@ -53,6 +53,11 @@ export function saveErrorMessage(error: SaveError): Message {
         title: '保存を中止しました',
         body: `編集できない箇所に変更が含まれていました。${unchanged}`,
       }
+    case 'non-block':
+      return {
+        title: '保存を中止しました',
+        body: `複製・削除・移動できない要素への操作が含まれていました。${unchanged}`,
+      }
     case 'patch-failed':
     case 'rebase-failed':
       return {

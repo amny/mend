@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <title>ブロック操作</title>
+</head>
+<body>
+  <ul id="list">
+    <li>一つ目の項目</li>
+    <li class="item" id="second">二つ目 &amp; 項目</li>
+    <li>三つ目の項目</li>
+  </ul>
+  <ol id="tight"><li>詰めた一</li><li>詰めた二</li></ol>
+  <div class="grid">
+    <div class="card" id="card-a">
+      <h3 id="card-a-title">カードA</h3>
+      <p>カードAの<strong>本文</strong>。</p>
+    </div>
+    <!-- カードの区切り -->
+    <div class="card">
+      <h3>カードB</h3>
+      <p>カードBの本文。</p>
+    </div>
+  </div>
+  <section id="sec">
+    <h2>見出し</h2>
+    <p>段落一。</p>
+    <p>段落二。</p>
+  </section>
+  <div id="implied"><p>終了タグのない段落
+  <p>次の段落</p></div>
+  <table id="table"><tr><td><p>表の中の段落</p></td></tr></table>
+  <div id="scripted"><p>スクリプトを含む</p><script>console.log("copied")</script></div>
+  <div id="between"><p>前の段落</p> 文の途中 <p>後の段落</p></div>
+</body>
+</html>

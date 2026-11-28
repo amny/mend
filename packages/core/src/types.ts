@@ -91,6 +91,8 @@ export interface DocElement {
   readonly startTag?: SourceRange
   /** Source range of the end tag; absent when the tag is implied or omitted. */
   readonly endTag?: SourceRange
+  /** Source range of each attribute (parallel to attrs); absent without a start tag in the source. */
+  readonly attrRanges?: readonly (SourceRange | undefined)[]
 }
 
 export interface DocText {
@@ -146,4 +148,30 @@ export interface TextEdit {
   readonly value: string | readonly string[] | { readonly nodes: InlineNodes }
   /** Set by the editor when computed white-space is pre/pre-wrap/break-spaces. OR-ed with record.preformatted. */
   readonly preformatted?: boolean
+  /**
+   * For a text in a copy made by block operations (Phase 3): the ids of the duplicate operations, newest first.
+   * `recordId` is then the record of the source the copied text came from.
+   */
+  readonly copies?: readonly number[]
 }
+
+/**
+ * An element of the source, or its copy made by block operations (Phase 3). A copy of a copy has two ids: copying an
+ * element whose instance has `copies` c with operation k gives `[k, ...c]`.
+ */
+export interface ElementRef {
+  /** Start tag offset of the element in the source (of the element that was copied, for copies). */
+  readonly offset: number
+  /** Ids of the duplicate operations that made this copy, newest first. Empty or absent for the source element. */
+  readonly copies?: readonly number[]
+}
+
+/**
+ * A block operation (Phase 3), applied in order. `duplicate` inserts a copy right after the target (without id
+ * attributes), `delete` removes it with the line break and indentation before it, and `move` swaps it with its
+ * previous or next element sibling.
+ */
+export type BlockOp =
+  | { readonly kind: 'duplicate'; readonly id: number; readonly target: ElementRef }
+  | { readonly kind: 'delete'; readonly target: ElementRef }
+  | { readonly kind: 'move'; readonly target: ElementRef; readonly direction: 'up' | 'down' }

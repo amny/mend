@@ -2,7 +2,15 @@
 import { buildDocument, parseSource, type ParsedSource } from './document'
 import { pathStep } from './label'
 import { validatePatches } from './patch'
-import type { DocNode, DocText, InlineNode, InlineNodes, MendDocument, Patch } from './types'
+import type {
+  DocNode,
+  DocText,
+  DocumentMode,
+  InlineNode,
+  InlineNodes,
+  MendDocument,
+  Patch,
+} from './types'
 
 export type VerificationIssueKind =
   | 'outside-patch'
@@ -124,61 +132,17 @@ function checkOutsidePatches(
       ]
 }
 
+type Push = (issue: VerificationIssue) => void
+
 /**
- * @param original        document the patches were made against
- * @param newSource       patched source
- * @param expectedValues  record id -> expected content of edited records (an empty text = text node removed; new
- *                        <br>s and inline elements are expected as new nodes)
- * @param parsed          optional parse of newSource to reuse
- * @param removed         start tag offsets of elements whose tags were removed (their children are expected in
- *                        their place)
+ * Compares an expected list of children with the parsed one. `expand` maps an expected node to what it became (for
+ * edited texts and removed elements); texts are joined and emptied texts dropped on both sides first.
  */
-export function verifySave(
-  original: MendDocument,
-  newSource: string,
-  expectedValues: ReadonlyMap<number, InlineNodes>,
-  patches: readonly Patch[],
-  parsed: ParsedSource = parseSource(newSource),
-  removed: ReadonlySet<number> = new Set(),
-): VerificationResult {
-  const issues: VerificationIssue[] = []
-  const push = (issue: VerificationIssue): void => {
-    if (issues.length < MAX_ISSUES) issues.push(issue)
-  }
-
-  try {
-    validatePatches(original.source.length, patches)
-    checkOutsidePatches(original.source, newSource, patches).forEach(push)
-  } catch (error: unknown) {
-    push({
-      kind: 'outside-patch',
-      path: ROOT_PATH,
-      expected: 'valid patches',
-      actual: String(error),
-    })
-  }
-
-  const actual = buildDocument(newSource, undefined, parsed).tree
-  if (actual.mode !== original.tree.mode) {
-    push({
-      kind: 'document-mode',
-      path: ROOT_PATH,
-      expected: original.tree.mode,
-      actual: actual.mode,
-    })
-  }
-
-  const expectedNodes = (n: DocNode): DocNode[] => {
-    if (n.kind === 'element' && n.startTag && removed.has(n.startTag.start)) {
-      return n.children.flatMap(expectedNodes)
-    }
-    if (n.kind !== 'text' || n.recordId < 0) return [n]
-    const record = original.records[n.recordId]
-    const content = expectedValues.get(n.recordId) ?? [
-      { kind: 'text', value: record?.value ?? n.value },
-    ]
-    return content.map((c) => toDocNode(c, n))
-  }
+function createComparer(
+  push: Push,
+  full: () => boolean,
+  expand: (n: DocNode) => DocNode[],
+): (exp: readonly DocNode[], act: readonly DocNode[], path: string, mapExpected: boolean) => void {
   const present = (n: DocNode): boolean => n.kind !== 'text' || n.value !== ''
 
   const compareLists = (
@@ -187,7 +151,7 @@ export function verifySave(
     path: string,
     mapExpected: boolean,
   ): void => {
-    const e = mergeTexts((mapExpected ? exp.flatMap(expectedNodes) : exp).filter(present))
+    const e = mergeTexts((mapExpected ? exp.flatMap(expand) : exp).filter(present))
     const a = mergeTexts(act.filter(present))
     if (e.length !== a.length) {
       push({ kind: 'child-count', path, expected: String(e.length), actual: String(a.length) })
@@ -195,7 +159,7 @@ export function verifySave(
     }
     e.forEach((en, i) => {
       const an = a[i]
-      if (!an || issues.length >= MAX_ISSUES) return
+      if (!an || full()) return
       const childPath = stepPath(path, e, i)
       compareNode(en, an, path, childPath, mapExpected)
     })
@@ -258,6 +222,109 @@ export function verifySave(
     }
   }
 
-  compareLists(original.tree.children, actual.children, ROOT_PATH, true)
+  return compareLists
+}
+
+/** Collects at most MAX_ISSUES issues. */
+function collector(): { issues: VerificationIssue[]; push: Push; full: () => boolean } {
+  const issues: VerificationIssue[] = []
+  return {
+    issues,
+    push: (issue) => {
+      if (issues.length < MAX_ISSUES) issues.push(issue)
+    },
+    full: () => issues.length >= MAX_ISSUES,
+  }
+}
+
+/** Checks the patches and that the source outside them is unchanged. */
+function checkPatches(
+  originalSource: string,
+  newSource: string,
+  patches: readonly Patch[],
+  push: Push,
+): void {
+  try {
+    validatePatches(originalSource.length, patches)
+    checkOutsidePatches(originalSource, newSource, patches).forEach(push)
+  } catch (error: unknown) {
+    push({
+      kind: 'outside-patch',
+      path: ROOT_PATH,
+      expected: 'valid patches',
+      actual: String(error),
+    })
+  }
+}
+
+/**
+ * @param original        document the patches were made against
+ * @param newSource       patched source
+ * @param expectedValues  record id -> expected content of edited records (an empty text = text node removed; new
+ *                        <br>s and inline elements are expected as new nodes)
+ * @param parsed          optional parse of newSource to reuse
+ * @param removed         start tag offsets of elements whose tags were removed (their children are expected in
+ *                        their place)
+ */
+export function verifySave(
+  original: MendDocument,
+  newSource: string,
+  expectedValues: ReadonlyMap<number, InlineNodes>,
+  patches: readonly Patch[],
+  parsed: ParsedSource = parseSource(newSource),
+  removed: ReadonlySet<number> = new Set(),
+): VerificationResult {
+  const { issues, push, full } = collector()
+  checkPatches(original.source, newSource, patches, push)
+
+  const actual = buildDocument(newSource, undefined, parsed).tree
+  if (actual.mode !== original.tree.mode) {
+    push({
+      kind: 'document-mode',
+      path: ROOT_PATH,
+      expected: original.tree.mode,
+      actual: actual.mode,
+    })
+  }
+
+  const expectedNodes = (n: DocNode): DocNode[] => {
+    if (n.kind === 'element' && n.startTag && removed.has(n.startTag.start)) {
+      return n.children.flatMap(expectedNodes)
+    }
+    if (n.kind !== 'text' || n.recordId < 0) return [n]
+    const record = original.records[n.recordId]
+    const content = expectedValues.get(n.recordId) ?? [
+      { kind: 'text', value: record?.value ?? n.value },
+    ]
+    return content.map((c) => toDocNode(c, n))
+  }
+
+  createComparer(push, full, expectedNodes)(
+    original.tree.children,
+    actual.children,
+    ROOT_PATH,
+    true,
+  )
+  return issues.length === 0 ? { ok: true } : { ok: false, issues }
+}
+
+/**
+ * Verifies a patched source against an expected tree built by the caller (block operations, Phase 3): the patches
+ * must be valid and the parsed tree must equal `expected` node for node (texts joined, emptied texts dropped).
+ */
+export function verifyTree(
+  originalSource: string,
+  expected: { readonly mode: DocumentMode; readonly children: readonly DocNode[] },
+  newSource: string,
+  patches: readonly Patch[],
+  parsed: ParsedSource,
+): VerificationResult {
+  const { issues, push, full } = collector()
+  checkPatches(originalSource, newSource, patches, push)
+  const actual = buildDocument(newSource, undefined, parsed).tree
+  if (actual.mode !== expected.mode) {
+    push({ kind: 'document-mode', path: ROOT_PATH, expected: expected.mode, actual: actual.mode })
+  }
+  createComparer(push, full, (n) => [n])(expected.children, actual.children, ROOT_PATH, false)
   return issues.length === 0 ? { ok: true } : { ok: false, issues }
 }

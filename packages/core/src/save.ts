@@ -1,11 +1,14 @@
 // The save pipeline (requirements 4.4): patch generation -> application -> verification -> next document.
+import { applyBlocks, instanceKey } from './blocks'
 import { buildDocument, parseSource } from './document'
 import { lineBreakMarkup } from './encodeEdit'
 import { encodeInline, INLINE_TAGS, isUnchangedContent, toInlineNodes } from './inline'
 import type { RebasePart } from './document'
-import { applyPatches, mapOffset } from './patch'
+import { applyPatches, composePatches, mapOffset } from './patch'
 import type {
+  BlockOp,
   DocElement,
+  ElementRef,
   DocNode,
   InlineNode,
   InlineNodes,
@@ -19,6 +22,7 @@ export type SaveErrorCode =
   | 'unknown-record'
   | 'non-editable'
   | 'non-removable'
+  | 'non-block'
   | 'encode-failed'
   | 'patch-failed'
   | 'verification-failed'
@@ -41,8 +45,15 @@ export interface SaveSuccess {
    * inline elements were inserted).
    */
   readonly expectedValues: ReadonlyMap<number, InlineNodes>
-  /** The new source of truth, keeping emptied text nodes as virtual records (same ids/order as the input). */
+  /** The same for texts in copies made by block operations, by instanceKey(copies, record id). */
+  readonly copyExpectedValues: ReadonlyMap<string, InlineNodes>
+  /**
+   * The new source of truth, keeping emptied text nodes as virtual records. Without block operations its records
+   * have the ids and order of the input; with them, the order of the new tree.
+   */
   readonly document: MendDocument
+  /** Start tag offset in the new source of an element of the input (or of a copy); undefined when it is gone. */
+  readonly mapElement: (ref: ElementRef) => number | undefined
 }
 
 export type SaveResult = SaveSuccess | { readonly ok: false; readonly error: SaveError }
@@ -124,15 +135,109 @@ function foldInsertions(tagPatches: readonly Patch[], textPatches: readonly Patc
   return [...textPatches.filter((p) => !folded.has(p)), ...tags]
 }
 
+type TextSaveResult =
+  | Omit<SaveSuccess, 'copyExpectedValues' | 'mapElement'>
+  | { readonly ok: false; readonly error: SaveError }
+
 /**
- * @param removals  start tag offsets of elements of the source whose tags are removed (their children stay)
+ * @param removals  elements of the source (start tag offsets) or of copies whose tags are removed (their children
+ *                  stay)
+ * @param blocks    block operations (Phase 3), applied in order before the text edits. Edits and removals of texts
+ *                  and elements in copies name them with `copies`.
  */
 export function prepareSave(
   doc: MendDocument,
   edits: readonly TextEdit[],
   options: SaveOptions = {},
-  removals: readonly number[] = [],
+  removals: readonly (number | ElementRef)[] = [],
+  blocks: readonly BlockOp[] = [],
 ): SaveResult {
+  const refs = removals.map((r): ElementRef => (typeof r === 'number' ? { offset: r } : r))
+  const inCopy = (copies: readonly number[] | undefined): boolean => (copies?.length ?? 0) > 0
+  if (blocks.length === 0) {
+    if (edits.some((e) => inCopy(e.copies)) || refs.some((r) => inCopy(r.copies))) {
+      return fail('unknown-record', 'Edits of copies were given without block operations')
+    }
+    const result = prepareTextSave(
+      doc,
+      edits,
+      options,
+      refs.map((r) => r.offset),
+    )
+    if (!result.ok) return result
+    return {
+      ...result,
+      copyExpectedValues: new Map(),
+      mapElement: (ref) => (inCopy(ref.copies) ? undefined : mapOffset(result.patches, ref.offset)),
+    }
+  }
+
+  const blocked = applyBlocks(doc, blocks)
+  if (!blocked.ok) {
+    return fail(blocked.code, blocked.message, blocked.issues)
+  }
+  const mappedEdits: TextEdit[] = []
+  for (const e of edits) {
+    const id = blocked.records.get(instanceKey(e.copies, e.recordId))
+    if (id === undefined) {
+      return fail(
+        'unknown-record',
+        `Text record ${e.recordId}${inCopy(e.copies) ? ` (copy ${(e.copies ?? []).join('.')})` : ''} is gone after the block operations`,
+      )
+    }
+    mappedEdits.push({
+      recordId: id,
+      value: e.value,
+      ...(e.preformatted !== undefined ? { preformatted: e.preformatted } : {}),
+    })
+  }
+  const mappedRemovals: number[] = []
+  for (const r of refs) {
+    const offset = blocked.elements.get(instanceKey(r.copies, r.offset))
+    if (offset === undefined) {
+      return fail(
+        'non-removable',
+        `The element at source offset ${r.offset} is gone after the block operations`,
+      )
+    }
+    mappedRemovals.push(offset)
+  }
+  const result = prepareTextSave(blocked.document, mappedEdits, options, mappedRemovals)
+  if (!result.ok) return result
+  let patches: readonly Patch[]
+  try {
+    patches = composePatches(doc.source, blocked.patches, result.patches, result.source)
+  } catch (error: unknown) {
+    return fail('patch-failed', describeError(error))
+  }
+  const expectedValues = new Map<number, InlineNodes>()
+  const copyExpectedValues = new Map<string, InlineNodes>()
+  for (const [id, content] of result.expectedValues) {
+    const key = blocked.keys.get(id)
+    if (!key) continue
+    if (key.copies.length === 0) expectedValues.set(key.recordId, content)
+    else copyExpectedValues.set(instanceKey(key.copies, key.recordId), content)
+  }
+  return {
+    ok: true,
+    source: result.source,
+    patches,
+    expectedValues,
+    copyExpectedValues,
+    document: result.document,
+    mapElement: (ref) => {
+      const offset = blocked.elements.get(instanceKey(ref.copies, ref.offset))
+      return offset === undefined ? undefined : mapOffset(result.patches, offset)
+    },
+  }
+}
+
+function prepareTextSave(
+  doc: MendDocument,
+  edits: readonly TextEdit[],
+  options: SaveOptions,
+  removals: readonly number[],
+): TextSaveResult {
   const latest = new Map(edits.map((e) => [e.recordId, e]))
   let tagPatches: Patch[]
   try {

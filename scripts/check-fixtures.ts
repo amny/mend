@@ -64,6 +64,22 @@ const checks: Readonly<Record<string, readonly Check[]>> = {
       includesAll('<strong>強調</p>', 'AT&amp<em>;T</em>'),
     ],
   ],
+  'blocks.html': [
+    ...common,
+    ['uses LF only', (_b, t) => !t.includes('\r')],
+    [
+      'contains lists, cards with ids, a comment, an unclosed <p>, a table and a script',
+      includesAll(
+        '<li class="item" id="second">',
+        '<ol id="tight"><li>',
+        'id="card-a-title"',
+        '<!-- カードの区切り -->',
+        '<p>終了タグのない段落\n',
+        '<td><p>',
+        '<script>',
+      ),
+    ],
+  ],
   'scripts.html': [
     ...common,
     [
