@@ -206,3 +206,20 @@ test('new elements survive a navigation of the editing iframe', async ({ page })
   const { source } = await saveOk(page)
   expectSingleReplacement(original(), source, '普通の段落', '<strong>普通の段落</strong>')
 })
+
+test('Ctrl+K asks the app for a URL on a selection, and removes the link inside one', async ({
+  page,
+}) => {
+  await open(page, FIXTURE)
+  const before = await structure(page)
+  await caret(page, '#plain', '普通の', 0, 3)
+  await expect.poll(async () => (await state(page)).formatting.canWrap).toBe(true)
+  await page.keyboard.press('ControlOrMeta+k')
+  expect(await page.evaluate(() => window.mendTest.shortcuts)).toEqual(['link'])
+  expect(await structure(page)).toBe(before)
+  await caret(page, '#in-link', '中の', 1)
+  await expect.poll(async () => (await state(page)).formatting.active.a).toBe('source')
+  await page.keyboard.press('ControlOrMeta+k')
+  expect(await innerHtml(page, '#in-link')).toBe('リンクの中の文')
+  expect(await page.evaluate(() => window.mendTest.shortcuts)).toEqual(['link'])
+})

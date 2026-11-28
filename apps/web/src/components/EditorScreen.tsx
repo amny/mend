@@ -1,7 +1,7 @@
 // Editor screen (docs/screens/editor.png): header, change list, editing view / preview, status bar and the
 // save flow (F-02 to F-05, S-03, S-04).
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactElement } from 'react'
-import { parseDocument, type SaveError } from '@mend/core'
+import { parseDocument, type InlineTag, type SaveError } from '@mend/core'
 import {
   createEditor,
   createPreview,
@@ -18,6 +18,7 @@ import {
   type OpenedFile,
 } from '../lib/fileAdapter'
 import { caretLocation, encodingLabel } from '../lib/format'
+import { formatAction } from '../lib/formatting'
 import {
   describeIssue,
   fileErrorMessage,
@@ -28,7 +29,9 @@ import {
 import { consumeSaveFault } from '../testHooks'
 import { ChangeList } from './ChangeList'
 import { Dialog, Toast } from './Dialog'
+import { FormatToolbar } from './FormatToolbar'
 import { Logo, RedoIcon, RefreshIcon, SearchIcon, UndoIcon, WarningIcon } from './Icons'
+import { LinkDialog } from './LinkDialog'
 import { SearchBar } from './SearchBar'
 
 export interface EditorScreenProps {
@@ -47,6 +50,8 @@ type Modal =
   | { readonly kind: 'save-error'; readonly error: SaveError }
   | { readonly kind: 'conflict'; readonly prepared: PreparedSave }
   | { readonly kind: 'message'; readonly message: Message }
+  /** Asks for the URL of a new link around the selection (Phase 2). */
+  | { readonly kind: 'link' }
 
 const ROOT_PATH = '(document)'
 
@@ -162,15 +167,47 @@ export function EditorScreen({
     setSearchFocus((n) => n + 1)
   }, [])
 
+  // --- Inline formatting (Phase 2) ---
+  const toggleFormat = (tag: InlineTag): void => {
+    const editor = editorRef.current
+    if (!editor) return
+    // A new link needs its URL first; the selection in the editing view stays while the dialog is open.
+    if (tag === 'a' && formatAction(editor.getState().formatting, 'a') === 'add') {
+      setModal({ kind: 'link' })
+      return
+    }
+    editor.toggleFormat(tag)
+    editor.focus()
+  }
+
+  const addLink = (href: string): void => {
+    setModal(null)
+    const editor = editorRef.current
+    if (!editor) return
+    if (editor.toggleFormat('a', href)) {
+      editor.focus()
+      return
+    }
+    setModal({
+      kind: 'message',
+      message: {
+        title: 'リンクを付けられませんでした',
+        body: '選択していた文字が見つかりませんでした。リンクにする文字を選び直してから、もう一度操作してください。',
+      },
+    })
+  }
+
   const commands = useRef<Record<Shortcut, () => void>>({
     save: () => {},
     saveAs: () => {},
     find: () => {},
+    link: () => {},
   })
   commands.current = {
     save: () => void save(false),
     saveAs: () => void save(true),
     find: openSearch,
+    link: () => setModal({ kind: 'link' }),
   }
 
   // --- Editor lifecycle ---
@@ -290,6 +327,12 @@ export function EditorScreen({
             </button>
           ))}
         </div>
+        <FormatToolbar
+          formatting={state?.formatting ?? { canWrap: false, active: {} }}
+          disabled={!state || readOnly !== null || mode !== 'edit'}
+          onToggle={toggleFormat}
+        />
+        <span className="topbar-divider" />
         <button
           type="button"
           className="icon-button"
@@ -453,6 +496,15 @@ export function EditorScreen({
         >
           <p>{modal.message.body}</p>
         </Dialog>
+      )}
+      {modal?.kind === 'link' && (
+        <LinkDialog
+          onSubmit={addLink}
+          onClose={() => {
+            setModal(null)
+            editorRef.current?.focus()
+          }}
+        />
       )}
       {toast && <Toast title={toast.title} body={toast.body} onDone={() => setToast(null)} />}
     </div>

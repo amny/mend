@@ -4,6 +4,7 @@ export {
   type ChangeEntry,
   type EditorOptions,
   type EditorState,
+  type FormattingState,
   type MendEditor,
   type PreparedSave,
   type ReadOnlyReason,

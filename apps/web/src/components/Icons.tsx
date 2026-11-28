@@ -104,3 +104,32 @@ export const CloseIcon = (): ReactElement => (
 export const Logo = ({ size = 28 }: { size?: number }): ReactElement => (
   <img src="/mend-icon.svg" width={size} height={size} alt="" className="logo" />
 )
+
+export const BoldIcon = (): ReactElement => (
+  <Icon>
+    <path d="M7 5h6a3.5 3.5 0 0 1 0 7H7z" />
+    <path d="M7 12h7a3.5 3.5 0 0 1 0 7H7z" />
+  </Icon>
+)
+
+export const ItalicIcon = (): ReactElement => (
+  <Icon>
+    <path d="M14 5h5" />
+    <path d="M5 19h5" />
+    <path d="M15 5 9 19" />
+  </Icon>
+)
+
+export const CodeIcon = (): ReactElement => (
+  <Icon>
+    <path d="m8 7-5 5 5 5" />
+    <path d="m16 7 5 5-5 5" />
+  </Icon>
+)
+
+export const LinkIcon = (): ReactElement => (
+  <Icon>
+    <path d="M10 14a4.5 4.5 0 0 0 6.4 0l3-3a4.5 4.5 0 0 0-6.4-6.4l-1 1" />
+    <path d="M14 10a4.5 4.5 0 0 0-6.4 0l-3 3a4.5 4.5 0 0 0 6.4 6.4l1-1" />
+  </Icon>
+)

@@ -34,14 +34,19 @@ const unchanged = async (page: Page, name: string): Promise<void> => {
 
 test.describe('AC-04: structure never changes', () => {
   // Shift+Enter inserts a new <br> (AC-12, tested below).
-  // Ctrl+B / I / E add a new inline element since Phase 2 (packages/editor/e2e/formatting.spec.ts).
+  // Ctrl+B / I / E add a new inline element since Phase 2 (formatting.spec.ts).
   test('Enter and Ctrl+U / K', async ({ page }) => {
     await openFixture(page, 'basic.html')
     const before = await structure(page)
     await caret(page, 'p.lead', '月次で', 2)
     await page.keyboard.press('Enter')
     await caret(page, 'p.lead', '受注データ', 0, 5)
-    for (const key of ['u', 'k']) await page.keyboard.press(`ControlOrMeta+${key}`)
+    await page.keyboard.press('ControlOrMeta+u')
+    // Ctrl+K asks for the URL of a new link (formatting.spec.ts); cancelling it changes nothing.
+    await page.keyboard.press('ControlOrMeta+k')
+    await expect(page.getByRole('dialog', { name: 'リンクを付ける' })).toBeVisible()
+    await page.keyboard.press('Escape')
+    await expect(page.getByRole('dialog')).toHaveCount(0)
     expect(await structure(page)).toBe(before)
     await expectChanges(page, 0)
     await unchanged(page, 'basic.html')

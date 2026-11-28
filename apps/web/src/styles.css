@@ -291,6 +291,7 @@ kbd {
 }
 .segmented {
   display: inline-flex;
+  flex-shrink: 0;
   margin-right: 12px;
   padding: 3px;
   border-radius: var(--radius);
@@ -298,6 +299,7 @@ kbd {
 }
 .segmented button {
   height: 30px;
+  white-space: nowrap;
   padding: 0 14px;
   border: 0;
   border-radius: 6px;
@@ -311,7 +313,18 @@ kbd {
   color: var(--text);
   box-shadow: 0 1px 2px rgb(0 0 0 / 0.08);
 }
+.format-toolbar {
+  display: inline-flex;
+  flex-shrink: 0;
+  gap: 2px;
+}
+.format-toolbar .icon-button[aria-pressed='true'] {
+  background: var(--accent-soft);
+  color: var(--accent-strong);
+}
 .topbar .button {
+  flex-shrink: 0;
+  white-space: nowrap;
   margin-left: 6px;
 }
 
@@ -519,6 +532,33 @@ kbd {
 }
 .dialog-warning .dialog-icon {
   color: var(--danger);
+}
+.field {
+  display: grid;
+  gap: 6px;
+}
+.field label {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+.field input {
+  height: 36px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  font: inherit;
+}
+.field input:focus {
+  outline: 2px solid var(--accent);
+  outline-offset: -1px;
+}
+.field input[aria-invalid='true'] {
+  border-color: var(--danger);
+}
+.dialog-content .field-error {
+  color: var(--danger);
+  font-size: 13px;
 }
 .dialog-content p {
   margin: 0;

@@ -105,7 +105,8 @@ export interface FormattingState {
   readonly active: Readonly<Partial<Record<InlineTag, 'new' | 'source' | 'fixed'>>>
 }
 
-export type Shortcut = 'save' | 'saveAs' | 'find'
+/** 'link': Ctrl+K on a selection outside links; the host asks for a URL and calls toggleFormat('a', url). */
+export type Shortcut = 'save' | 'saveAs' | 'find' | 'link'
 
 export interface EditorOptions {
   /** The element the editor fills. It should have a size. */
@@ -1073,8 +1074,15 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
     } else if (key === 'b' || key === 'i' || key === 'e') {
       e.preventDefault()
       toggleFormat(key === 'b' ? 'strong' : key === 'i' ? 'em' : 'code')
-    } else if (key === 'u' || key === 'k') {
-      // No underline; links need a URL from the host page (P2-4).
+    } else if (key === 'k') {
+      // Inside a link: remove it. On a selection: the host page asks for the URL, then calls toggleFormat('a', url).
+      e.preventDefault()
+      const formatting = formattingInfo()
+      const link = formatting.active.a
+      if (link === 'new' || link === 'source') toggleFormat('a')
+      else if (formatting.canWrap && link === undefined) onShortcut?.('link')
+    } else if (key === 'u') {
+      // No underline.
       e.preventDefault()
     }
   }
