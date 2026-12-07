@@ -251,7 +251,11 @@ interface Separator {
  */
 function separatorBefore(prev: WNode | undefined, source: string): Separator | undefined {
   if (prev?.kind !== 'text' || prev.virtual) return undefined
-  const slice = source.slice(prev.start, prev.end)
+  return separatorIn(source, prev.start, prev.end)
+}
+
+function separatorIn(source: string, start: number, end: number): Separator | undefined {
+  const slice = source.slice(start, end)
   if (!ASCII_WHITESPACE.test(slice)) return undefined
   const lf = slice.lastIndexOf('\n')
   const cr = slice.lastIndexOf('\r')
@@ -259,10 +263,24 @@ function separatorBefore(prev: WNode | undefined, source: string): Separator | u
   if (at < 0) return undefined
   if (at === lf && slice[at - 1] === '\r') at -= 1
   return {
-    srcStart: prev.start + at,
+    srcStart: start + at,
     text: slice.slice(at),
     rest: normalizeNewlines(slice.slice(0, at)),
   }
+}
+
+/**
+ * The line break in front of a block whose previous sibling is the text of `record` (for the editor's DOM, which must
+ * follow the same rule as the source): `value` is what a duplicate writes before its copy, `rest` what the text keeps
+ * when the block is deleted. Undefined when the block does not start a line of its own.
+ */
+export function lineBreakBefore(
+  source: string,
+  record: TextRecord,
+): { readonly value: string; readonly rest: string } | undefined {
+  if (record.virtual) return undefined
+  const sep = separatorIn(source, record.start, record.end)
+  return sep ? { value: normalizeNewlines(sep.text), rest: sep.rest } : undefined
 }
 
 const rangeOf = (n: WElement): SourceRange => {
@@ -477,6 +495,45 @@ function applyOp(state: State, op: BlockOp): Step {
       { start: a.start, end: a.end, text: bytesB },
       { start: b.start, end: b.end, text: bytesA },
     ],
+  }
+}
+
+export interface BlockOptions {
+  readonly duplicate: boolean
+  readonly delete: boolean
+  readonly moveUp: boolean
+  readonly moveDown: boolean
+}
+
+const workTrees = new WeakMap<MendDocument, readonly WNode[]>()
+
+/**
+ * What block operations are possible on the element of `doc` whose start tag begins at `offset` (by the same rules as
+ * applyBlocks), or undefined when it is not a block. The result may still fail verification when saving.
+ */
+export function blockOptions(doc: MendDocument, offset: number): BlockOptions | undefined {
+  let tree = workTrees.get(doc)
+  if (!tree) {
+    tree = fromDoc(doc.tree.children, doc)
+    workTrees.set(doc, tree)
+  }
+  const found = find(tree, { offset })
+  if (
+    !found ||
+    !isBlockCandidate(
+      found.node.el,
+      found.ancestors.map((a) => a.el),
+    )
+  )
+    return undefined
+  const parent = found.ancestors[found.ancestors.length - 1]
+  const siblings = parent ? parent.children : tree
+  const index = found.path[found.path.length - 1] ?? 0
+  return {
+    duplicate: !descendants(found.node).some((d) => NOT_COPIED.has(d.el.tagName)),
+    delete: true,
+    moveUp: neighbor(siblings, index, -1, doc.source) !== undefined,
+    moveDown: neighbor(siblings, index, 1, doc.source) !== undefined,
   }
 }
 

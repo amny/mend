@@ -15,7 +15,17 @@ export {
   type EncodeInlineResult,
 } from './inline'
 export { applyPatches, composePatches, mapOffset } from './patch'
-export { BLOCK_TAGS, instanceKey, isBlockCandidate } from './blocks'
+export {
+  applyBlocks,
+  BLOCK_TAGS,
+  blockOptions,
+  instanceKey,
+  isBlockCandidate,
+  lineBreakBefore,
+  type BlockOptions,
+  type BlockResult,
+  type BlockSuccess,
+} from './blocks'
 export {
   verifySave,
   type VerificationIssue,

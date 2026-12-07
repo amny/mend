@@ -1,6 +1,8 @@
 // @mend/editor: the editing iframe, structure guard, IME, undo/redo, change list, search and preview.
 export {
   createEditor,
+  type BlockAction,
+  type BlockState,
   type ChangeEntry,
   type EditorOptions,
   type EditorState,

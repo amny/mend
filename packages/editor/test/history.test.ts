@@ -181,7 +181,11 @@ describe('line break entries', () => {
     const kept = filterEntries(
       h,
       (part) =>
-        (isTextEntry(part) ? part.node : part.kind === 'unwrap' ? part.element : part.left) !== 'b',
+        (isTextEntry(part)
+          ? part.node
+          : part.kind === 'unwrap' || part.kind === 'block'
+            ? part.element
+            : part.left) !== 'b',
     )
     expect(kept.undo.map((e) => e.kind)).toEqual(['typing', 'typing'])
     expect(kept.undo).toMatchObject([{ node: 'a' }, { node: 'c' }])

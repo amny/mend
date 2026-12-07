@@ -1,13 +1,18 @@
 // The editing view: iframe display, structure guard, IME, undo/redo, change list, search and post-save resync.
 // All side effects on the iframe live here; the decisions are made by the pure modules it imports.
 import {
+  blockOptions,
   contentTexts,
   INLINE_TAGS,
+  instanceKey,
   isRemovableElement,
-  mapOffset,
+  lineBreakBefore,
   normalizeEditedValue,
   prepareSave as coreSave,
+  type BlockOp,
+  type BlockOptions,
   type DocElement,
+  type ElementRef,
   type DocNode,
   type InlineNode,
   type InlineNodes,
@@ -29,6 +34,7 @@ import {
   record as recordEntry,
   redo as redoStep,
   undo as undoStep,
+  type BlockEntry,
   type BreakEntry,
   type EntryKind,
   type History,
@@ -49,6 +55,7 @@ import {
 import { createOverlay } from './overlay'
 import { revertMutations } from './revert'
 import { changedRange, findMatches, flattenLineBreaks } from './textRange'
+import { baseView, blockView, elementsAt, refKey, type View } from './view'
 
 export type ReadOnlyReason =
   /** The browser DOM did not match the parse (requirements 5.2). `detail` is the path and reason. */
@@ -91,7 +98,22 @@ export interface EditorState {
   /** Where the caret is: the element (e.g. "p.lead") and the record label, or null outside editable text. */
   readonly caret: { readonly element: string; readonly label: string } | null
   readonly formatting: FormattingState
+  readonly block: BlockState
 }
+
+/** Block operations at the selection (Phase 3). */
+export interface BlockState {
+  /** The blocks around the selection, innermost first, e.g. ["li", "ul", "div.card"]. */
+  readonly path: readonly string[]
+  /** Index into path of the block the operations act on (setBlockLevel); -1 when there is none. */
+  readonly level: number
+  readonly canDuplicate: boolean
+  readonly canDelete: boolean
+  readonly canMoveUp: boolean
+  readonly canMoveDown: boolean
+}
+
+export type BlockAction = 'duplicate' | 'delete' | 'moveUp' | 'moveDown'
 
 /** Inline formatting at the selection (Phase 2). */
 export interface FormattingState {
@@ -128,8 +150,10 @@ export interface PreparedSave {
   readonly values: ReadonlyMap<number, readonly string[]>
   /** New <br>s and inline elements, and the text nodes around and inside them, that this save writes. */
   readonly structure: { readonly elements: ReadonlySet<Element>; readonly texts: ReadonlySet<Text> }
-  /** Elements of the source whose tags this save removes. */
-  readonly removed: ReadonlySet<DocElement>
+  /** Elements of the source (refKey) whose tags this save removes. */
+  readonly removed: ReadonlySet<string>
+  /** The block operations this save writes. */
+  readonly ops: readonly BlockOp[]
 }
 
 export interface MendEditor {
@@ -150,6 +174,13 @@ export interface MendEditor {
    * done (e.g. the selection spans several nodes, or the element cannot be removed).
    */
   readonly toggleFormat: (tag: InlineTag, href?: string) => boolean
+  /** Phase 3: chooses the block the operations act on (an index into EditorState.block.path). */
+  readonly setBlockLevel: (level: number) => void
+  /**
+   * Phase 3: duplicates, deletes or moves the chosen block (recorded in the undo history). Returns false when nothing
+   * was done (no block, or core refuses the operation).
+   */
+  readonly blockAction: (action: BlockAction) => boolean
   /** E-06: scrolls to a change (ChangeEntry.id) and puts the caret or selection at it. */
   readonly revealChange: (id: string) => void
   /**
@@ -233,6 +264,16 @@ type Entry = HistoryEntry<Text, Element>
 
 const NO_FORMATTING: FormattingState = { canWrap: false, active: {} }
 
+const sameBlock = (a: BlockState, b: BlockState | undefined): boolean =>
+  b !== undefined &&
+  a.level === b.level &&
+  a.path.length === b.path.length &&
+  a.path.every((p, i) => p === b.path[i]) &&
+  a.canDuplicate === b.canDuplicate &&
+  a.canDelete === b.canDelete &&
+  a.canMoveUp === b.canMoveUp &&
+  a.canMoveDown === b.canMoveDown
+
 const isInlineTag = (tag: string): tag is InlineTag => (INLINE_TAGS as ReadonlySet<string>).has(tag)
 
 const sameFormatting = (a: FormattingState, b: FormattingState | undefined): boolean =>
@@ -266,14 +307,6 @@ const firstRecord = (nodes: readonly DocNode[]): number => {
   }
   return -1
 }
-
-/** The elements of a tree whose start tag begins at `offset`. */
-const elementsAt = (nodes: readonly DocNode[], offset: number): DocElement[] =>
-  nodes.flatMap((n): DocElement[] =>
-    n.kind === 'element'
-      ? [...(n.startTag?.start === offset ? [n] : []), ...elementsAt(n.children, offset)]
-      : [],
-  )
 
 const htmlBlobUrl = (source: string): string =>
   URL.createObjectURL(new Blob([source], { type: 'text/html;charset=utf-8' }))
@@ -319,15 +352,29 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
   let win: FrameWindow = loadedWin
 
   // --- State (mutable only inside this closure) ---
-  let mend = options.document
+  /** The source of truth (what the file holds). */
+  let base = options.document
+  /** Unsaved block operations (Phase 3), in order. */
+  let ops: readonly BlockOp[] = []
+  /** The document the DOM shows: `base` with `ops` applied. */
+  let view: View = baseView(base)
+  /** view.doc: records, tree and labels of what the DOM shows. */
+  let mend = view.doc
+  let nextOpId = 1
+  /** The chosen block: an index into the blocks around the selection, reset when the innermost one changes. */
+  let blockLevel = 0
+  let blockInnermost: Element | undefined
   let map: NodeMap = emptyNodeMap()
   let history: History<Text, Element> = emptyHistory()
   /** <br> elements this editor inserted (Shift+Enter) that are not in the source of truth yet. */
   let newBreaks = new Set<Element>()
   /** Inline elements this editor inserted (Phase 2) that are not in the source of truth yet. */
   let newInlines = new Set<Element>()
-  /** Elements of the source whose tags were removed (P2-3), not saved yet -> the (detached) DOM element. */
-  let removedElements = new Map<DocElement, Element>()
+  /**
+   * Elements of the source (or copies) whose tags were removed (P2-3), not saved yet: refKey -> the reference and the
+   * (detached) DOM element. An entry whose element was deleted by a block operation is kept but not saved.
+   */
+  let removedElements = new Map<string, { readonly ref: ElementRef; readonly element: Element }>()
   let readOnly: ReadOnlyReason | null = null
   /** Record ids whose node may differ from the record value. */
   let touched = new Set<number>()
@@ -362,7 +409,10 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
   }
 
   const isNewBreak = (n: Node): boolean => newBreaks.has(n as Element)
-  const isRemoved = (d: DocElement): boolean => removedElements.has(d)
+  const isRemoved = (d: DocElement): boolean => {
+    const ref = view.refOf(d)
+    return ref !== undefined && removedElements.has(refKey(ref))
+  }
   const newKind = (n: Node): NewNodeKind =>
     newBreaks.has(n as Element) ? 'br' : newInlines.has(n as Element) ? 'inline' : undefined
   /** The text nodes of a record: its lines when split by new <br>s, else the one node. */
@@ -702,7 +752,9 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
    * first child to the node of its last child (with the new elements and texts of that child's record). undefined
    * when a child has no DOM node (e.g. a comment): such elements are never removed.
    */
-  const childNodesOf = (target: DocElement): ChildNode[] | undefined => {
+  const childNodesOf = (ref: ElementRef): ChildNode[] | undefined => {
+    const target = view.elementOf(ref)
+    if (!target) return undefined
     const kids = flattenRemoved(target.children, isRemoved)
     const nodeOf = (d: DocNode | undefined, last: boolean): ChildNode | undefined => {
       if (d?.kind === 'text') {
@@ -729,20 +781,23 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
     if (remove) {
       nodes = Array.from(e.element.childNodes)
       e.element.replaceWith(...nodes)
-      removedElements = new Map([...removedElements, [e.target, e.element]])
+      removedElements = new Map([
+        ...removedElements,
+        [refKey(e.target), { ref: e.target, element: e.element }],
+      ])
     } else {
       const children = childNodesOf(e.target)
       const first = children?.[0]
       if (!children || !first) {
         setReadOnly({
           code: 'guard-failed',
-          detail: `the children of a removed <${e.target.tagName}> were not found`,
+          detail: `the children of a removed <${e.element.localName}> were not found`,
         })
         return
       }
       first.before(e.element)
       e.element.append(...children)
-      removedElements = new Map([...removedElements].filter(([d]) => d !== e.target))
+      removedElements = new Map([...removedElements].filter(([key]) => key !== refKey(e.target)))
       nodes = [e.element]
     }
     discardOwnRecords()
@@ -764,6 +819,283 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
     sel.setBaseAndExtent(parent, index(first), parent, index(last) + 1)
   }
 
+  // --- Block operations (Phase 3) ---
+  const textsIn = (root: Node): Text[] => {
+    const walker = (root.ownerDocument ?? doc).createTreeWalker(root, NodeFilter.SHOW_TEXT)
+    const out: Text[] = []
+    for (let n = walker.nextNode(); n; n = walker.nextNode()) if (isText(n)) out.push(n)
+    return out
+  }
+  const firstEditableText = (root: Node): Text | undefined => textsIn(root).find(isEditableText)
+
+  /**
+   * Switches to the view of `nextOps`: the node map is rebuilt against it, touched records are carried over by their
+   * keys and the texts inside `affected` are marked touched. Changes nothing and returns false when the DOM does not
+   * match the new view.
+   */
+  const switchView = (
+    nextOps: readonly BlockOp[],
+    next: View,
+    affected: readonly Node[],
+  ): boolean => {
+    const mapped = mapNodes(doc, next.doc, false, newKind, (d) => {
+      const ref = next.refOf(d)
+      return ref !== undefined && removedElements.has(refKey(ref))
+    })
+    if (!mapped.ok) {
+      console.warn(
+        `Mend: the editing view does not match the block operations: ${mapped.mismatch.reason} at ${mapped.mismatch.path}`,
+      )
+      return false
+    }
+    const old = view
+    touched = new Set(
+      [...touched].flatMap((id) => {
+        const key = old.keyOf(id)
+        const nextId = key ? next.idOf(instanceKey(key.copies, key.recordId)) : undefined
+        return nextId === undefined ? [] : [nextId]
+      }),
+    )
+    ops = nextOps
+    view = next
+    mend = next.doc
+    map = mapped.map
+    affected.forEach((n) => textsIn(n).forEach(markTouched))
+    return true
+  }
+
+  /** The removed elements inside a block of the view, as removed elements of its copy made by duplicate `id`. */
+  const copiedRemovals = (
+    target: DocElement,
+    id: number,
+  ): [string, { readonly ref: ElementRef; readonly element: Element }][] => {
+    const start = target.startTag?.start ?? 0
+    const end = target.endTag?.end ?? 0
+    return [...removedElements.values()].flatMap(({ ref, element }) => {
+      const at = view.elementOf(ref)?.startTag?.start
+      if (at === undefined || at <= start || at >= end) return []
+      const copy: ElementRef = { offset: ref.offset, copies: [id, ...(ref.copies ?? [])] }
+      return [[refKey(copy), { ref: copy, element: element.cloneNode(false) as Element }]]
+    })
+  }
+
+  /** A copy of a block has the new <br>s, new inline elements and placeholders of the block. */
+  const registerCopy = (orig: Node, copy: Node): void => {
+    if (newBreaks.has(orig as Element)) newBreaks.add(copy as Element)
+    if (newInlines.has(orig as Element)) newInlines.add(copy as Element)
+    if (isText(orig) && placeholders.has(orig)) placeholders.add(copy as Text)
+    orig.childNodes.forEach((c, i) => {
+      const k = copy.childNodes[i]
+      if (k) registerCopy(c, k)
+    })
+  }
+
+  const swapNodes = (a: Element, b: Element): void => {
+    const parent = a.parentNode
+    if (!parent) return
+    if (a.nextSibling === b) parent.insertBefore(b, a)
+    else if (b.nextSibling === a) parent.insertBefore(a, b)
+    else {
+      const after = a.nextSibling
+      parent.insertBefore(a, b)
+      parent.insertBefore(b, after)
+    }
+  }
+
+  const applyBlockDom = (e: BlockEntry<Text, Element>, forward: boolean): void => {
+    if (e.action === 'duplicate') {
+      if (forward) e.element.after(...(e.line ? [e.line] : []), e.copy)
+      else {
+        e.copy.remove()
+        e.line?.remove()
+      }
+    } else if (e.action === 'delete') {
+      if (forward) {
+        e.element.remove()
+        if (e.prev && e.prevAfter === '') e.prev.remove()
+        else if (e.prev) e.prev.data = e.prevAfter
+      } else {
+        if (e.prev && e.prevAfter === '') {
+          e.parent.insertBefore(e.prev, e.parent.childNodes[e.index - 1] ?? null)
+        }
+        if (e.prev) e.prev.data = e.prevBefore
+        e.parent.insertBefore(e.element, e.parent.childNodes[e.index] ?? null)
+      }
+    } else {
+      swapNodes(e.element, e.other)
+    }
+    discardOwnRecords()
+  }
+
+  /**
+   * Applies a block entry forwards or backwards: the DOM, the operations and the view. Changes nothing and returns
+   * false when core refuses the operations or the DOM does not match the new view.
+   */
+  const applyBlock = (e: BlockEntry<Text, Element>, forward: boolean): boolean => {
+    if (!forward && ops[ops.length - 1] !== e.op) return false
+    const nextOps = forward ? [...ops, e.op] : ops.slice(0, -1)
+    const next = blockView(base, nextOps)
+    if (!next.ok) {
+      console.warn(`Mend: block operation refused: ${next.message}`)
+      return false
+    }
+    const oldRemoved = removedElements
+    if (e.op.kind === 'duplicate') {
+      const opId = e.op.id
+      const target = view.elementOf(e.op.target)
+      removedElements = forward
+        ? new Map([...removedElements, ...(target ? copiedRemovals(target, opId) : [])])
+        : new Map([...removedElements].filter(([, r]) => r.ref.copies?.[0] !== opId))
+    }
+    applyBlockDom(e, forward)
+    const affected =
+      e.action === 'duplicate' && forward
+        ? [e.copy]
+        : e.action === 'delete' && !forward
+          ? [e.element]
+          : []
+    if (switchView(nextOps, next.view, affected)) return true
+    applyBlockDom(e, !forward)
+    removedElements = oldRemoved
+    return false
+  }
+
+  /** Puts the caret at the start of the first editable text of a block after a block operation. */
+  const caretInto = (el: Element | null | undefined): void => {
+    const t = el?.isConnected ? firstEditableText(el) : undefined
+    if (t) setCaret(t, 0)
+    el?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+  }
+
+  interface BlockTarget {
+    readonly element: Element
+    readonly target: DocElement
+    readonly options: BlockOptions
+  }
+
+  /** The blocks around the selection, innermost first. */
+  const blocksAround = (): BlockTarget[] => {
+    if (readOnly !== null || composing) return []
+    const focus = selection()?.focusNode
+    const start = !focus
+      ? null
+      : focus.nodeType === Node.ELEMENT_NODE
+        ? (focus as Element)
+        : focus.parentElement
+    const out: BlockTarget[] = []
+    for (let el = start; el; el = el.parentElement) {
+      const d = map.elementOf.get(el)
+      const options = d?.startTag ? blockOptions(mend, d.startTag.start) : undefined
+      if (d && options) out.push({ element: el, target: d, options })
+    }
+    return out
+  }
+
+  /** The block the operations act on (EditorState.block.level), if any. */
+  const chosenBlock = (
+    around: readonly BlockTarget[] = blocksAround(),
+  ): BlockTarget | undefined => {
+    const innermost = around[0]?.element
+    if (innermost !== blockInnermost) {
+      blockInnermost = innermost
+      blockLevel = 0
+    }
+    return around[Math.min(blockLevel, around.length - 1)]
+  }
+
+  const blockInfo = (): BlockState => {
+    const around = blocksAround()
+    const chosen = chosenBlock(around)
+    return {
+      path: around.map((b) => elementLabel(b.element)),
+      level: chosen ? around.indexOf(chosen) : -1,
+      canDuplicate: chosen?.options.duplicate ?? false,
+      canDelete: chosen?.options.delete ?? false,
+      canMoveUp: chosen?.options.moveUp ?? false,
+      canMoveDown: chosen?.options.moveDown ?? false,
+    }
+  }
+
+  const blockAction = (action: BlockAction): boolean => {
+    if (readOnly !== null || composing) return false
+    flush()
+    const chosen = chosenBlock()
+    if (!chosen) return false
+    const { element, target, options } = chosen
+    const ref = view.refOf(target)
+    if (!ref) return false
+    const time = Date.now()
+    const prev = element.previousSibling
+    const prevRecord = isText(prev) ? recordOfNode(prev) : undefined
+    const lineBreak = prevRecord ? lineBreakBefore(mend.source, prevRecord) : undefined
+    let entry: BlockEntry<Text, Element>
+    if (action === 'duplicate') {
+      if (!options.duplicate) return false
+      const copy = element.cloneNode(true) as Element
+      registerCopy(element, copy)
+      ;[copy, ...Array.from(copy.querySelectorAll('[id]'))].forEach((el) =>
+        el.removeAttribute('id'),
+      )
+      entry = {
+        kind: 'block',
+        action: 'duplicate',
+        op: { kind: 'duplicate', id: nextOpId, target: ref },
+        element,
+        copy,
+        line: lineBreak ? doc.createTextNode(lineBreak.value) : undefined,
+        time,
+      }
+      nextOpId += 1
+    } else if (action === 'delete') {
+      const parent = element.parentElement
+      if (!options.delete || !parent) return false
+      entry = {
+        kind: 'block',
+        action: 'delete',
+        op: { kind: 'delete', target: ref },
+        element,
+        parent,
+        index: Array.prototype.indexOf.call(parent.childNodes, element) as number,
+        prev: lineBreak && isText(prev) ? prev : undefined,
+        prevBefore: isText(prev) ? prev.data : '',
+        prevAfter: lineBreak?.rest ?? '',
+        time,
+      }
+    } else {
+      const up = action === 'moveUp'
+      if (!(up ? options.moveUp : options.moveDown)) return false
+      let other = up ? element.previousSibling : element.nextSibling
+      while (other && other.nodeType !== Node.ELEMENT_NODE) {
+        other = up ? other.previousSibling : other.nextSibling
+      }
+      if (!other) return false
+      entry = {
+        kind: 'block',
+        action: 'move',
+        op: { kind: 'move', target: ref, direction: up ? 'up' : 'down' },
+        element,
+        other: other as Element,
+        time,
+      }
+    }
+    const sel = selection()
+    const kept =
+      sel && sel.anchorNode && sel.focusNode
+        ? ([sel.anchorNode, sel.anchorOffset, sel.focusNode, sel.focusOffset] as const)
+        : undefined
+    const nextBlock = element.nextElementSibling ?? element.previousElementSibling
+    if (!applyBlock(entry, true)) return false
+    if (entry.action === 'duplicate') caretInto(entry.copy)
+    else if (entry.action === 'delete') caretInto(nextBlock)
+    else {
+      if (kept && kept[0].isConnected && kept[2].isConnected) sel?.setBaseAndExtent(...kept)
+      element.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+    }
+    blockInnermost = undefined
+    commit(entry)
+    return true
+  }
+
   const applyText = (e: TextEntry<Text>, forward: boolean): void => {
     const [from, to] = forward ? [e.before, e.after] : [e.after, e.before]
     writeText(e.node, to)
@@ -782,7 +1114,16 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
     if (isTextEntry(e)) applyText(e, forward)
     else if (e.kind === 'wrap') applyWrap(e, forward === e.inserted)
     else if (e.kind === 'unwrap') applyUnwrap(e, forward === e.removed)
-    else applyBreak(e, forward === e.inserted)
+    else if (e.kind === 'block') {
+      if (!applyBlock(e, forward)) {
+        setReadOnly({
+          code: 'guard-failed',
+          detail: `the ${forward ? 'redo' : 'undo'} of a block operation (${e.action}) failed`,
+        })
+        return
+      }
+      caretInto(e.action === 'duplicate' && forward ? e.copy : e.element)
+    } else applyBreak(e, forward === e.inserted)
     const focus = selection()?.focusNode
     const el = focus?.nodeType === Node.ELEMENT_NODE ? (focus as Element) : focus?.parentElement
     el?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
@@ -916,8 +1257,9 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
 
   /** Removes the tags of an element of the source (P2-3); its children take its place. */
   const removeSourceElement = (element: Element): boolean => {
-    const target = map.elementOf.get(element)
-    if (!target || !isRemovableElement(target) || element.childNodes.length === 0) return false
+    const d = map.elementOf.get(element)
+    const target = d ? view.refOf(d) : undefined
+    if (!d || !target || !isRemovableElement(d) || element.childNodes.length === 0) return false
     if (!childNodesOf(target)) return false
     const entry: UnwrapEntry<Element> = {
       kind: 'unwrap',
@@ -1103,7 +1445,11 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
     const focus = sel?.focusNode
     const editable = isEditableText(focus) ? focus : undefined
     if (sel && editable) lastCaret = { node: editable, offset: sel.focusOffset }
-    if (editable !== caretNode || !sameFormatting(formattingInfo(), state.formatting)) {
+    if (
+      editable !== caretNode ||
+      !sameFormatting(formattingInfo(), state.formatting) ||
+      !sameBlock(blockInfo(), state.block)
+    ) {
       caretNode = editable
       emit(false)
     }
@@ -1134,11 +1480,14 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
   }
 
   // --- Highlights (V-04): Highlight API + adoptedStyleSheets (attachDocument), no DOM nodes added ---
-  /** The removed element of a change id "remove:<offset>". */
-  const removedTarget = (id: string): DocElement | undefined => {
+  /** Change id of a removed element: "remove:<offset>", or "remove:<offset>:<copies>" for one in a copy. */
+  const removeChangeId = (ref: ElementRef): string =>
+    `remove:${ref.offset}${ref.copies?.length ? `:${ref.copies.join('.')}` : ''}`
+  /** The removed element of a change id, when it is in the view. */
+  const removedTarget = (id: string): ElementRef | undefined => {
     if (!id.startsWith('remove:')) return undefined
-    const offset = Number(id.slice('remove:'.length))
-    return [...removedElements.keys()].find((d) => d.startTag?.start === offset)
+    const found = [...removedElements.values()].find((r) => removeChangeId(r.ref) === id)
+    return found && view.elementOf(found.ref) ? found.ref : undefined
   }
 
   const updateHighlights = (changes: readonly ChangeEntry[]): void => {
@@ -1264,23 +1613,28 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
       })
     }
     touched = stillTouched
-    const removals = [...removedElements.keys()].map((target): ChangeEntry => {
+    const positions = new Map<string, number>()
+    const removals = [...removedElements.values()].flatMap(({ ref }): ChangeEntry[] => {
+      const target = view.elementOf(ref)
+      if (!target) return []
       const recordId = firstRecord(target.children)
       const text = docText(target.children)
-      return {
-        id: `remove:${target.startTag?.start ?? -1}`,
-        kind: 'remove',
-        recordId,
-        label: mend.records[recordId]?.label ?? '',
-        before: `<${target.tagName}>${text}</${target.tagName}>`,
-        after: text,
-      }
+      const id = removeChangeId(ref)
+      positions.set(id, target.startTag?.start ?? 0)
+      return [
+        {
+          id,
+          kind: 'remove',
+          recordId,
+          label: mend.records[recordId]?.label ?? '',
+          before: `<${target.tagName}>${text}</${target.tagName}>`,
+          after: text,
+        },
+      ]
     })
-    // Document order: by source position.
+    // Document order: by position in what the view shows.
     const position = (c: ChangeEntry): number =>
-      c.kind === 'remove'
-        ? Number(c.id.slice('remove:'.length))
-        : (mend.records[c.recordId]?.start ?? 0)
+      positions.get(c.id) ?? mend.records[c.recordId]?.start ?? 0
     return [...changes, ...removals].sort((a, b) => position(a) - position(b))
   }
 
@@ -1323,6 +1677,7 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
       search: { query: searchQuery, count: searchRanges.length, current: searchCurrent },
       caret: caretInfo(),
       formatting: formattingInfo(),
+      block: blockInfo(),
     }
     updateHighlights(changes)
     listeners.forEach((l) => l(state))
@@ -1502,7 +1857,13 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
     })
     const oldRemoved = removedElements
     removedElements = new Map()
-    for (const [d, el] of oldRemoved) {
+    for (const [key, { ref, element: el }] of oldRemoved) {
+      const d = view.elementOf(ref)
+      if (!d) {
+        // Deleted by a block operation: kept detached (it comes back with the undo of the deletion).
+        removedElements.set(key, { ref, element: el })
+        continue
+      }
       const loaded = fresh.map.domOf.get(d)
       if (!loaded) {
         attachDocument()
@@ -1513,7 +1874,7 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
       }
       sourceMap.set(el, loaded)
       loaded.replaceWith(...Array.from(loaded.childNodes))
-      removedElements.set(d, loaded)
+      removedElements.set(key, { ref, element: loaded })
     }
     const next = mapNodes(doc, mend, false, newKind, isRemoved)
     if (!next.ok) {
@@ -1567,14 +1928,20 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
       listeners.add(listener)
       return () => listeners.delete(listener)
     },
-    getDocument: () => mend,
+    getDocument: () => base,
     undo,
     redo,
     toggleFormat,
+    setBlockLevel: (level) => {
+      chosenBlock()
+      blockLevel = Math.max(0, level)
+      emit(false)
+    },
+    blockAction,
     revertChange: (changeId) => {
       if (readOnly !== null || composing) return
       const target = removedTarget(changeId)
-      const element = target ? removedElements.get(target) : undefined
+      const element = target ? removedElements.get(refKey(target))?.element : undefined
       if (target && element) {
         flush()
         const entry: UnwrapEntry<Element> = {
@@ -1709,34 +2076,71 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
         const node = map.nodeOf[id]
         const rec = mend.records[id]
         const content = contentOf(id)
-        if (!node || !rec || !isChanged(content, rec)) continue
-        edits.push({ recordId: id, value: { nodes: content }, preformatted: isPreformatted(node) })
+        const key = view.keyOf(id)
+        if (!node || !rec || !key || !isChanged(content, rec)) continue
+        edits.push({
+          recordId: key.recordId,
+          ...(key.copies.length > 0 ? { copies: key.copies } : {}),
+          value: { nodes: content },
+          preformatted: isPreformatted(node),
+        })
         values.set(id, linesOfRecord(id).map(textValue))
         if (map.linesOf.has(id)) {
           linesOfRecord(id).forEach((line) => texts.add(line))
           newElementsOf(id).forEach((el) => elements.add(el))
         }
       }
-      const removed = new Set(removedElements.keys())
-      const removals = [...removed].flatMap((d) => (d.startTag ? [d.startTag.start] : []))
+      // Removed elements inside deleted blocks are not saved (they come back with the undo of the deletion).
+      const live = [...removedElements].filter(([, r]) => view.elementOf(r.ref) !== undefined)
       return {
-        result: coreSave(mend, edits, saveOptions, removals),
+        result: coreSave(
+          base,
+          edits,
+          saveOptions,
+          live.map(([, r]) => r.ref),
+          ops,
+        ),
         document: mend,
         values,
         structure: { elements, texts },
-        removed,
+        removed: new Set(live.map(([key]) => key)),
+        ops,
       }
     },
     commitSave: (prepared) => {
+      if (!prepared.result.ok) throw new Error('Mend: commitSave got a failed save')
+      const result: SaveSuccess = prepared.result
+      if (prepared.ops !== ops) {
+        // Block operations changed while the file was being written: the DOM no longer shows what the file holds.
+        base = result.document
+        ops = []
+        view = baseView(base)
+        mend = view.doc
+        map = emptyNodeMap()
+        history = emptyHistory()
+        setReadOnly({
+          code: 'resync-failed',
+          detail: 'block operations changed while the file was being written',
+        })
+        emit()
+        return
+      }
       if (prepared.document !== mend) {
         throw new Error('Mend: commitSave got a save prepared from an older document')
       }
-      if (!prepared.result.ok) throw new Error('Mend: commitSave got a failed save')
-      const result: SaveSuccess = prepared.result
       flush()
       const old = mend
       // 1. The DOM takes the values the new source decodes to (U+00A0 rule), unless the user typed meanwhile.
-      for (const [id, content] of result.expectedValues) {
+      const expectedById = new Map<number, InlineNodes>()
+      result.expectedValues.forEach((content, recordId) => {
+        const id = view.idOf(instanceKey([], recordId))
+        if (id !== undefined) expectedById.set(id, content)
+      })
+      result.copyExpectedValues.forEach((content, key) => {
+        const id = view.idOf(key)
+        if (id !== undefined) expectedById.set(id, content)
+      })
+      for (const [id, content] of expectedById) {
         const expected = contentTexts(content)
         const lines = linesOfRecord(id)
         const current = lines.map(textValue)
@@ -1766,40 +2170,62 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
       // 2b. Saved <br>s and inline elements are part of the source now: history that would remove them is dropped
       // (decided with the user: line breaks and formatting cannot be undone across a save; plain text edits still can).
       const { elements: saved, texts: savedTexts } = prepared.structure
+      // Saved block operations are part of the source as well; so are deletions, and with them the history of the
+      // texts inside deleted blocks. An undone block operation cannot be redone after the save.
+      const deleted = history.undo.flatMap((e) =>
+        e.kind === 'block' && e.action === 'delete' ? [e.element] : [],
+      )
+      const inDeleted = (n: Node): boolean => deleted.some((el) => el.contains(n))
+      if (history.redo.some((e) => e.kind === 'block')) history = { ...history, redo: [] }
       history = filterEntries(history, (part) => {
-        if (isTextEntry(part)) return !savedTexts.has(part.node)
+        if (part.kind === 'block') return false
+        if (isTextEntry(part)) return !savedTexts.has(part.node) && !inDeleted(part.node)
         // Unwrap entries are handled with the elements of the source below.
         if (part.kind === 'unwrap') return true
         if (part.kind === 'wrap') {
           return (
             ![part.left, part.inner, part.right].some((t) => savedTexts.has(t)) &&
-            !saved.has(part.element)
+            !saved.has(part.element) &&
+            !inDeleted(part.left)
           )
         }
-        return !savedTexts.has(part.left) && !savedTexts.has(part.right) && !saved.has(part.br)
+        return (
+          !savedTexts.has(part.left) &&
+          !savedTexts.has(part.right) &&
+          !saved.has(part.br) &&
+          !inDeleted(part.left)
+        )
       })
       newBreaks = new Set([...newBreaks].filter((br) => !saved.has(br)))
       newInlines = new Set([...newInlines].filter((el) => !saved.has(el)))
       // 2c. Saved removals are part of the source too. Elements of the old tree are found again in the new one by the
       // position of their start tag (an element removed while the file was being written stays removed).
-      const translate = (d: DocElement): DocElement | undefined => {
-        if (prepared.removed.has(d) || !d.startTag) return undefined
-        const offset = mapOffset(result.patches, d.startTag.start)
+      // Copies made by the saved block operations are elements of the source now.
+      const translate = (ref: ElementRef): ElementRef | undefined => {
+        const d = view.elementOf(ref)
+        if (prepared.removed.has(refKey(ref)) || !d) return undefined
+        const offset = result.mapElement(ref)
+        if (offset === undefined) return undefined
         const found = elementsAt(result.document.tree.children, offset)
         const [only] = found
-        return found.length === 1 && only?.tagName === d.tagName ? only : undefined
+        return found.length === 1 && only?.tagName === d.tagName ? { offset } : undefined
       }
       history = mapTargets(history, translate)
       removedElements = new Map(
-        [...removedElements].flatMap(([d, el]): [DocElement, Element][] => {
-          const next = translate(d)
-          return next ? [[next, el]] : []
-        }),
+        [...removedElements].flatMap(
+          ([, r]): [string, { readonly ref: ElementRef; readonly element: Element }][] => {
+            const next = translate(r.ref)
+            return next ? [[refKey(next), { ref: next, element: r.element }]] : []
+          },
+        ),
       )
       // 3. Rebuild the node map against the new source of truth (S-05).
       const nodes = [...touched].flatMap((id) => linesOfRecord(id))
-      const next = mapNodes(doc, result.document, false, newKind, isRemoved)
-      mend = result.document
+      base = result.document
+      ops = []
+      view = baseView(base)
+      mend = view.doc
+      const next = mapNodes(doc, mend, false, newKind, isRemoved)
       if (!next.ok) {
         map = emptyNodeMap()
         setReadOnly({

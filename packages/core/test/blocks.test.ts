@@ -1,6 +1,6 @@
 // Phase 3 (P3-1): block operations (duplicate, delete, move) as whole ranges of the source.
 import { describe, expect, it } from 'vitest'
-import { instanceKey, isBlockCandidate } from '../src/blocks'
+import { blockOptions, instanceKey, isBlockCandidate, lineBreakBefore } from '../src/blocks'
 import { applyPatches, composePatches } from '../src/patch'
 import { prepareSave, type SaveResult, type SaveSuccess } from '../src/save'
 import type {
@@ -461,5 +461,36 @@ describe('composing patches', () => {
     expect(composePatches(a, [], [{ start: 1, end: 2, text: 'B' }], 'aBcdefghij')).toEqual([
       { start: 1, end: 2, text: 'B' },
     ])
+  })
+})
+
+describe('helpers for the editor', () => {
+  it('blockOptions follows the rules of the block operations', () => {
+    expect(blockOptions(doc, at(src, '<li>一つ目'))).toEqual({
+      duplicate: true,
+      delete: true,
+      moveUp: false,
+      moveDown: true,
+    })
+    expect(blockOptions(doc, at(src, '<div id="scripted">'))).toMatchObject({ duplicate: false })
+    expect(blockOptions(doc, at(src, '<p>前の段落'))).toMatchObject({ moveDown: false })
+    expect(blockOptions(doc, at(src, '<p>終了タグのない'))).toBeUndefined()
+    expect(blockOptions(doc, at(src, '<p>表の中'))).toBeUndefined()
+  })
+
+  it('lineBreakBefore gives the line break a duplicate writes and what a deletion keeps', () => {
+    const before = (markup: string): TextRecord => {
+      const offset = at(src, markup)
+      const r = doc.records.find((x) => x.end === offset)
+      if (!r) throw new Error(`no text before ${markup}`)
+      return r
+    }
+    expect(lineBreakBefore(src, before('<li>一つ目'))).toEqual({ value: '\n    ', rest: '' })
+    expect(lineBreakBefore(src, before('<p>後の段落'))).toBeUndefined()
+    const { doc: crlf } = loadFixture('crlf.html')
+    const offset = at(crlf.source, '<li>末尾に空白')
+    const r = crlf.records.find((x) => x.end === offset)
+    if (!r) throw new Error('no text before the item')
+    expect(lineBreakBefore(crlf.source, r)).toEqual({ value: '\n\t\t\t', rest: '' })
   })
 })
