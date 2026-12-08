@@ -66,12 +66,13 @@ class Mismatch extends Error {
 
 /**
  * Builds the node map. `checkText` compares text values too (on first load; after a save the user may have
- * typed while the file was being written, so only the structure is compared).
+ * typed while the file was being written, so only the structure is compared). 'fixed' compares the texts the user
+ * cannot edit (whitespace between blocks, etc.) and comments: used after block operations, which move such texts.
  */
 export function mapNodes(
   doc: Document,
   mend: MendDocument,
-  checkText: boolean,
+  checkText: boolean | 'fixed',
   /**
    * Elements inserted by the editor (not in the source). Each is followed by a text node of the same record; a new
    * inline element holds a text node, then any number of (new element, text node) pairs.
@@ -131,7 +132,10 @@ export function mapNodes(
             throw new Mismatch(here, `expected text, found ${describeDom(n)}`)
           }
           const text = n as Text
-          if (checkText && text.data !== d.value) throw new Mismatch(here, 'text differs')
+          const fixed = d.recordId < 0 || mend.records[d.recordId]?.status !== 'editable'
+          if ((checkText === true || (checkText === 'fixed' && fixed)) && text.data !== d.value) {
+            throw new Mismatch(here, 'text differs')
+          }
           if (d.recordId >= 0) {
             recordOf.set(text, d.recordId)
             nodeOf[d.recordId] = text
@@ -164,7 +168,10 @@ export function mapNodes(
           return
         }
         case 'comment':
-          if (n.nodeType !== Node.COMMENT_NODE || (checkText && (n as Comment).data !== d.data)) {
+          if (
+            n.nodeType !== Node.COMMENT_NODE ||
+            (checkText !== false && (n as Comment).data !== d.data)
+          ) {
             throw new Mismatch(here, `expected a comment, found ${describeDom(n)}`)
           }
           return

@@ -65,7 +65,8 @@ export interface UnwrapEntry<B> {
 /**
  * A block operation (Phase 3). Forwards: `duplicate` puts `line` (the line break and indentation, if any) and `copy`
  * right after `element`; `delete` removes `element` (child `index` of `parent`) and sets the text before it, `prev`,
- * from `prevBefore` to `prevAfter` (removing it when that is empty); `move` swaps `element` and `other`.
+ * from `prevBefore` to `prevAfter` (removing it when that is empty); `move` swaps `element` with its neighbouring
+ * element in the direction of the operation (backwards: in the other direction).
  */
 export type BlockEntry<N, B> =
   | {
@@ -94,9 +95,25 @@ export type BlockEntry<N, B> =
       readonly action: 'move'
       readonly op: BlockOp
       readonly element: B
-      readonly other: B
       readonly time: number
     }
+
+/**
+ * A block operation taken back on its own from the change list (P3-3): `entry` was operation `index` of the unsaved
+ * operations. Forwards: the later operations are undone (`before`, as they were made), `entry` is undone, and the
+ * later operations are done again (`after`, made again against the document without `entry`). Backwards is the
+ * reverse. `removals` are the removed elements inside a copy made by `entry` (refKey, reference and element), which
+ * go away with the copy.
+ */
+export interface UnblockEntry<N, B> {
+  readonly kind: 'unblock'
+  readonly entry: BlockEntry<N, B>
+  readonly index: number
+  readonly before: readonly BlockEntry<N, B>[]
+  readonly after: readonly BlockEntry<N, B>[]
+  readonly removals: readonly (readonly [string, ElementRef, B])[]
+  readonly time: number
+}
 
 /** Several changes undone and redone as one step (e.g. reverting a text that has line breaks). Applied in order. */
 export interface GroupEntry<N, B> {
@@ -112,6 +129,7 @@ export const isTextEntry = <N, B>(e: HistoryEntry<N, B>): e is TextEntry<N> =>
   e.kind !== 'wrap' &&
   e.kind !== 'unwrap' &&
   e.kind !== 'block' &&
+  e.kind !== 'unblock' &&
   e.kind !== 'group'
 
 export interface History<N, B = never> {
@@ -182,7 +200,12 @@ export function redo<N, B>(history: History<N, B>): Step<N, B> | undefined {
 }
 
 export type Part<N, B> =
-  TextEntry<N> | BreakEntry<N, B> | WrapEntry<N, B> | UnwrapEntry<B> | BlockEntry<N, B>
+  | TextEntry<N>
+  | BreakEntry<N, B>
+  | WrapEntry<N, B>
+  | UnwrapEntry<B>
+  | BlockEntry<N, B>
+  | UnblockEntry<N, B>
 
 /** Rewrites every entry part; undefined from `fn` drops the entry (a group is dropped as a whole). */
 function mapEntries<N, B, M, C>(
@@ -253,6 +276,30 @@ export function mapNodes<N, B, M, C>(
   br: (node: B) => C | undefined,
 ): History<M, C> | undefined {
   let missing = false
+  const optional = (n: N | undefined): { ok: boolean; node: M | undefined } => {
+    if (n === undefined) return { ok: true, node: undefined }
+    const m = text(n)
+    return { ok: m !== undefined, node: m }
+  }
+  const mapBlock = (part: BlockEntry<N, B>): BlockEntry<M, C> | undefined => {
+    const element = br(part.element)
+    if (element === undefined) return undefined
+    if (part.action === 'duplicate') {
+      const copy = br(part.copy)
+      const line = optional(part.line)
+      return copy === undefined || !line.ok
+        ? undefined
+        : { ...part, element, copy, line: line.node }
+    }
+    if (part.action === 'delete') {
+      const parent = br(part.parent)
+      const prev = optional(part.prev)
+      return parent === undefined || !prev.ok
+        ? undefined
+        : { ...part, element, parent, prev: prev.node }
+    }
+    return { ...part, element }
+  }
   const moved = mapEntries<N, B, M, C>(history, (part) => {
     if (isTextEntry(part)) {
       const node = text(part.node)
@@ -265,40 +312,25 @@ export function mapNodes<N, B, M, C>(
       return element === undefined ? undefined : { ...part, element }
     }
     if (part.kind === 'block') {
-      const element = br(part.element)
-      if (element === undefined) {
+      const block = mapBlock(part)
+      if (block === undefined) missing = true
+      return block
+    }
+    if (part.kind === 'unblock') {
+      const entry = mapBlock(part.entry)
+      const before = part.before.map(mapBlock)
+      const after = part.after.map(mapBlock)
+      const removals = part.removals.map(([key, ref, el]) => {
+        const m = br(el)
+        return m === undefined ? undefined : ([key, ref, m] as const)
+      })
+      const all = <T>(list: readonly (T | undefined)[]): list is readonly T[] =>
+        list.every((x) => x !== undefined)
+      if (!entry || !all(before) || !all(after) || !all(removals)) {
         missing = true
         return undefined
       }
-      const optional = (n: N | undefined): { ok: boolean; node: M | undefined } => {
-        if (n === undefined) return { ok: true, node: undefined }
-        const m = text(n)
-        return { ok: m !== undefined, node: m }
-      }
-      if (part.action === 'duplicate') {
-        const copy = br(part.copy)
-        const line = optional(part.line)
-        if (copy === undefined || !line.ok) {
-          missing = true
-          return undefined
-        }
-        return { ...part, element, copy, line: line.node }
-      }
-      if (part.action === 'delete') {
-        const parent = br(part.parent)
-        const prev = optional(part.prev)
-        if (parent === undefined || !prev.ok) {
-          missing = true
-          return undefined
-        }
-        return { ...part, element, parent, prev: prev.node }
-      }
-      const other = br(part.other)
-      if (other === undefined) {
-        missing = true
-        return undefined
-      }
-      return { ...part, element, other }
+      return { ...part, entry, before, after, removals }
     }
     if (part.kind === 'wrap') {
       const left = text(part.left)

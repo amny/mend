@@ -145,7 +145,18 @@ test('edits inside a deleted block come back with the undo', async ({ page }) =>
   await caret(page, '#sec p', '段落二', 0)
   await page.keyboard.type('第')
   await act(page, 'delete')
-  expect((await state(page)).changes).toEqual([])
+  // The edit is inside the deleted block: only the deletion is listed.
+  expect((await state(page)).changes).toEqual([
+    {
+      id: 'block:1',
+      kind: 'block',
+      action: 'delete',
+      recordId: -1,
+      label: expect.any(String) as unknown,
+      before: '<p>第段落二。</p>',
+      after: '',
+    },
+  ])
   await page.keyboard.press('ControlOrMeta+z')
   expect((await state(page)).changes).toMatchObject([{ before: '段落二。', after: '第段落二。' }])
   const { source } = await saveOk(page)
