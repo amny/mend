@@ -1,4 +1,5 @@
 // Pre-save verification (requirements 5.7): re-parse the new source and compare it with the expected tree.
+import { changedAttributes, type AttributeChange } from './attributes'
 import { buildDocument, parseSource, type ParsedSource } from './document'
 import { pathStep } from './label'
 import { validatePatches } from './patch'
@@ -273,6 +274,8 @@ export function verifySave(
   patches: readonly Patch[],
   parsed: ParsedSource = parseSource(newSource),
   removed: ReadonlySet<number> = new Set(),
+  /** Start tag offset -> the attribute changes of that element (Phase 4). */
+  attributes: ReadonlyMap<number, readonly AttributeChange[]> = new Map(),
 ): VerificationResult {
   const { issues, push, full } = collector()
   checkPatches(original.source, newSource, patches, push)
@@ -291,6 +294,10 @@ export function verifySave(
     if (n.kind === 'element' && n.startTag && removed.has(n.startTag.start)) {
       return n.children.flatMap(expectedNodes)
     }
+    const changes =
+      n.kind === 'element' && n.startTag ? attributes.get(n.startTag.start) : undefined
+    if (n.kind === 'element' && changes)
+      return [{ ...n, attrs: changedAttributes(n.attrs, changes) }]
     if (n.kind !== 'text' || n.recordId < 0) return [n]
     const record = original.records[n.recordId]
     const content = expectedValues.get(n.recordId) ?? [

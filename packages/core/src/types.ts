@@ -159,6 +159,13 @@ export interface TextEdit {
  * An element of the source, or its copy made by block operations (Phase 3). A copy of a copy has two ids: copying an
  * element whose instance has `copies` c with operation k gives `[k, ...c]`.
  */
+/** A change of one attribute of an element (Phase 4): `value` null removes the attribute. */
+export interface AttributeEdit {
+  readonly element: ElementRef
+  readonly name: string
+  readonly value: string | null
+}
+
 export interface ElementRef {
   /** Start tag offset of the element in the source (of the element that was copied, for copies). */
   readonly offset: number
@@ -175,3 +182,18 @@ export type BlockOp =
   | { readonly kind: 'duplicate'; readonly id: number; readonly target: ElementRef }
   | { readonly kind: 'delete'; readonly target: ElementRef }
   | { readonly kind: 'move'; readonly target: ElementRef; readonly direction: 'up' | 'down' }
+  /**
+   * Phase 4, tables: `insertRow` puts an empty row after the target row (same tags and attributes without id, cells
+   * empty); `insertColumn` puts an empty cell after the target cell's column in every row; `deleteColumn` and
+   * `moveColumn` delete or move that cell in every row. Rows are deleted and moved with `delete` and `move`. New
+   * rows and cells are named like copies (`copies: [id]`); the empty text of a new cell is record -(n + 1), n being
+   * the index of the cell in the new row, or of the row in the table for a new column.
+   */
+  | { readonly kind: 'insertRow'; readonly id: number; readonly target: ElementRef }
+  | { readonly kind: 'insertColumn'; readonly id: number; readonly target: ElementRef }
+  | { readonly kind: 'deleteColumn'; readonly target: ElementRef }
+  | {
+      readonly kind: 'moveColumn'
+      readonly target: ElementRef
+      readonly direction: 'left' | 'right'
+    }

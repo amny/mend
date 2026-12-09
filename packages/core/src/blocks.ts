@@ -106,6 +106,8 @@ interface WText {
   readonly chain: Chain
   /** The record of the source this text is (a copy of); undefined for a line break written by a duplicate. */
   readonly record: TextRecord | undefined
+  /** The empty text of a new table cell (Phase 4): its record id in keys, negative. */
+  readonly newId?: number
   readonly value: string
   readonly start: number
   readonly end: number
@@ -363,105 +365,124 @@ interface Step {
 
 class BlockError extends Error {}
 
-function applyOp(state: State, op: BlockOp): Step {
-  const { source, tree } = state
-  const found = find(tree, op.target)
-  const where = `${op.kind} of <${found?.node.el.tagName ?? '?'}> at ${op.target.offset}${
+const describeRef = (op: BlockOp, node: WElement | undefined): string =>
+  `${op.kind} of <${node?.el.tagName ?? '?'}> at ${op.target.offset}${
     op.target.copies?.length ? ` (copy ${op.target.copies.join('.')})` : ''
   }`
-  if (!found) throw new BlockError(`Mend: no element for the ${where}`)
-  const { node, path, ancestors } = found
-  if (
-    !isBlockCandidate(
-      node.el,
-      ancestors.map((a) => a.el),
-    )
-  ) {
-    throw new BlockError(`Mend: the element of the ${where} is not a block`)
+
+/** The element of a reference in the working tree, with what the primitives need around it. */
+interface Place extends Found {
+  readonly parentPath: readonly number[]
+  readonly index: number
+  readonly siblings: readonly WNode[]
+}
+
+function place(tree: readonly WNode[], ref: ElementRef, what: string): Place {
+  const found = find(tree, ref)
+  if (!found) throw new BlockError(`Mend: no element for the ${what}`)
+  const parentPath = found.path.slice(0, -1)
+  const parent = parentPath.length > 0 ? found.ancestors[found.ancestors.length - 1] : undefined
+  return {
+    ...found,
+    parentPath,
+    index: found.path[found.path.length - 1] ?? 0,
+    siblings: parent ? parent.children : tree,
   }
-  const parentPath = path.slice(0, -1)
-  const index = path[path.length - 1] ?? 0
-  const parent = parentPath.length > 0 ? ancestors[ancestors.length - 1] : undefined
-  const siblings = parent ? parent.children : tree
+}
+
+/** Inserts `text` at `at` and the new nodes into the children of the place's parent, after child `after`. */
+function insertAfter(
+  state: State,
+  p: Place,
+  after: number,
+  at: number,
+  text: string,
+  nodes: readonly WNode[],
+): Step {
+  const shift: MapPos = (pos, side) =>
+    pos > at || (pos === at && side === 'start') ? pos + text.length : pos
+  const mapped = state.tree.map((n) => mapNode(n, shift))
+  return {
+    state: {
+      source: state.source.slice(0, at) + text + state.source.slice(at),
+      tree: updateChildren(mapped, p.parentPath, (children) => [
+        ...children.slice(0, after + 1),
+        ...nodes,
+        ...children.slice(after + 1),
+      ]),
+    },
+    patches: [{ start: at, end: at, text }],
+  }
+}
+
+function duplicateAt(state: State, p: Place, id: number, what: string): Step {
+  const { source } = state
+  const { node, index } = p
+  if (descendants(node).some((d) => NOT_COPIED.has(d.el.tagName))) {
+    throw new BlockError(`Mend: the ${what} would copy a script`)
+  }
   const range = rangeOf(node)
-  const sep = separatorBefore(siblings[index - 1], source)
+  const sep = separatorBefore(p.siblings[index - 1], source)
+  const strips = idStrips(node, source)
+  const at = range.end
+  const sepText = sep?.text ?? ''
+  const kept = strips.reduceRight(
+    (s, r) => s.slice(0, r.start - range.start) + s.slice(r.end - range.start),
+    source.slice(range.start, range.end),
+  )
+  const removedBefore = (pos: number): number =>
+    strips.filter((r) => r.end <= pos).reduce((d, r) => d + r.end - r.start, 0)
+  const toCopy = (pos: number): number =>
+    at + sepText.length + (pos - range.start) - removedBefore(pos)
+  const line: WNode[] = sep ? [lineText(sep.text, at, [id])] : []
+  return insertAfter(state, p, index, at, sepText + kept, [...line, copyNode(node, toCopy, id)])
+}
 
-  if (op.kind === 'duplicate') {
-    if (descendants(node).some((d) => NOT_COPIED.has(d.el.tagName))) {
-      throw new BlockError(`Mend: the ${where} would copy a script`)
-    }
-    const strips = idStrips(node, source)
-    const at = range.end
-    const sepText = sep?.text ?? ''
-    const kept = (from: number, to: number): string =>
-      strips.reduceRight(
-        (s, r) => s.slice(0, r.start - from) + s.slice(r.end - from),
-        source.slice(from, to),
-      )
-    const text = sepText + kept(range.start, range.end)
-    const removedBefore = (pos: number): number =>
-      strips.filter((r) => r.end <= pos).reduce((d, r) => d + r.end - r.start, 0)
-    const toCopy = (pos: number): number =>
-      at + sepText.length + (pos - range.start) - removedBefore(pos)
-    const shift: MapPos = (pos, side) =>
-      pos > at || (pos === at && side === 'start') ? pos + text.length : pos
-    const copy = copyNode(node, toCopy, op.id)
-    const line: readonly WNode[] = sep
-      ? [
-          {
-            kind: 'text',
-            chain: [op.id],
-            record: undefined,
-            value: normalizeNewlines(sep.text),
-            start: at,
-            end: at + sepText.length,
-            virtual: false,
-          },
-        ]
-      : []
-    const mapped = tree.map((n) => mapNode(n, shift))
-    return {
-      state: {
-        source: source.slice(0, at) + text + source.slice(at),
-        tree: updateChildren(mapped, parentPath, (children) => [
-          ...children.slice(0, index + 1),
-          ...line,
-          copy,
-          ...children.slice(index + 1),
-        ]),
-      },
-      patches: [{ start: at, end: at, text }],
-    }
+/** A whitespace text written by an operation (not a record of the source). */
+const lineText = (raw: string, start: number, chain: Chain): WText => ({
+  kind: 'text',
+  chain,
+  record: undefined,
+  value: normalizeNewlines(raw),
+  start,
+  end: start + raw.length,
+  virtual: false,
+})
+
+function deleteAt(state: State, p: Place): Step {
+  const { source, tree } = state
+  const range = rangeOf(p.node)
+  const sep = separatorBefore(p.siblings[p.index - 1], source)
+  const from = sep ? sep.srcStart : range.start
+  const length = range.end - from
+  const shift: MapPos = (pos) => (pos <= from ? pos : pos >= range.end ? pos - length : from)
+  const mapped = tree.map((n) => mapNode(n, shift))
+  return {
+    state: {
+      source: source.slice(0, from) + source.slice(range.end),
+      tree: updateChildren(mapped, p.parentPath, (children) =>
+        children.flatMap((c, i): WNode[] => {
+          if (i === p.index) return []
+          if (i === p.index - 1 && sep && c.kind === 'text') {
+            return sep.rest === '' ? [] : [{ ...c, value: sep.rest }]
+          }
+          return [c]
+        }),
+      ),
+    },
+    patches: [{ start: from, end: range.end, text: '' }],
   }
+}
 
-  if (op.kind === 'delete') {
-    const from = sep ? sep.srcStart : range.start
-    const length = range.end - from
-    const shift: MapPos = (pos) => (pos <= from ? pos : pos >= range.end ? pos - length : from)
-    const mapped = tree.map((n) => mapNode(n, shift))
-    return {
-      state: {
-        source: source.slice(0, from) + source.slice(range.end),
-        tree: updateChildren(mapped, parentPath, (children) =>
-          children.flatMap((c, i): WNode[] => {
-            if (i === index) return []
-            if (i === index - 1 && sep && c.kind === 'text') {
-              return sep.rest === '' ? [] : [{ ...c, value: sep.rest }]
-            }
-            return [c]
-          }),
-        ),
-      },
-      patches: [{ start: from, end: range.end, text: '' }],
-    }
-  }
-
-  const other = neighbor(siblings, index, op.direction === 'up' ? -1 : 1, source)
+function moveAt(state: State, p: Place, step: -1 | 1, what: string): Step {
+  const { source, tree } = state
+  const { siblings, index } = p
+  const other = neighbor(siblings, index, step, source)
   const otherNode = other === undefined ? undefined : siblings[other]
   if (other === undefined || otherNode?.kind !== 'element') {
-    throw new BlockError(`Mend: nothing to swap with for the ${where} ${op.direction}`)
+    throw new BlockError(`Mend: nothing to swap with for the ${what}`)
   }
-  const [i1, i2] = op.direction === 'up' ? [other, index] : [index, other]
+  const [i1, i2] = step < 0 ? [other, index] : [index, other]
   const n1 = siblings[i1]
   const n2 = siblings[i2]
   if (n1?.kind !== 'element' || n2?.kind !== 'element') throw new BlockError('unreachable')
@@ -470,7 +491,7 @@ function applyOp(state: State, op: BlockOp): Step {
   const bytesA = source.slice(a.start, a.end)
   const bytesB = source.slice(b.start, b.end)
   const gapShift = bytesB.length - bytesA.length
-  const moved = updateChildren(tree, parentPath, (children) =>
+  const moved = updateChildren(tree, p.parentPath, (children) =>
     children.map((c, i) =>
       i === i1
         ? shiftNode(n2, a.start - b.start)
@@ -495,6 +516,290 @@ function applyOp(state: State, op: BlockOp): Step {
       { start: a.start, end: a.end, text: bytesB },
       { start: b.start, end: b.end, text: bytesA },
     ],
+  }
+}
+
+// --- Tables (Phase 4) ---
+
+const SECTIONS: ReadonlySet<string> = new Set(['thead', 'tbody', 'tfoot'])
+const CELLS: ReadonlySet<string> = new Set(['td', 'th'])
+
+const elementChildren = (n: WElement): WElement[] =>
+  n.children.flatMap((c) => (c.kind === 'element' ? [c] : []))
+
+/** The rows of a table in document order (directly in it, or in its sections). */
+const rowsOf = (table: WElement): WElement[] =>
+  elementChildren(table).flatMap((c) =>
+    c.el.tagName === 'tr'
+      ? [c]
+      : SECTIONS.has(c.el.tagName)
+        ? elementChildren(c).filter((r) => r.el.tagName === 'tr')
+        : [],
+  )
+
+const cellsOf = (row: WElement): WElement[] =>
+  elementChildren(row).filter((c) => CELLS.has(c.el.tagName))
+
+/**
+ * Whether the rows and columns of a table can be edited: an HTML table outside the contexts where blocks are
+ * refused, without nested tables, colgroups, colspan or rowspan, whose rows and cells have both tags written and
+ * hold only cells (and whitespace and comments), every row with the same number of cells.
+ */
+function isEditableTable(table: WElement, ancestors: readonly WElement[], source: string): boolean {
+  if (table.el.namespace !== HTML_NS || table.el.tagName !== 'table') return false
+  if (!ancestors.every((a) => a.el.namespace === HTML_NS && !BLOCKED_ANCESTORS.has(a.el.tagName))) {
+    return false
+  }
+  const inside = descendants(table)
+  if (
+    inside.some(
+      (d) => d.el.tagName === 'table' || d.el.tagName === 'colgroup' || d.el.tagName === 'col',
+    )
+  ) {
+    return false
+  }
+  const rows = rowsOf(table)
+  const width = rows[0] ? cellsOf(rows[0]).length : 0
+  return (
+    rows.length > 0 &&
+    width > 0 &&
+    rows.every(
+      (row) =>
+        hasBothTags(row) &&
+        cellsOf(row).length === width &&
+        row.children.every(
+          (c) =>
+            (c.kind === 'element' &&
+              CELLS.has(c.el.tagName) &&
+              hasBothTags(c) &&
+              !c.attrs.some((a) => a.name === 'colspan' || a.name === 'rowspan')) ||
+            (c.kind === 'other' && c.node.kind === 'comment') ||
+            (c.kind === 'text' &&
+              !c.virtual &&
+              ASCII_WHITESPACE.test(source.slice(c.start, c.end))),
+        ),
+    )
+  )
+}
+
+/** The table around a row or cell of the working tree, when its rows and columns can be edited. */
+function editableTableOf(p: Found, source: string): WElement | undefined {
+  const i = p.ancestors.map((a) => a.el.tagName).lastIndexOf('table')
+  const table = i >= 0 ? p.ancestors[i] : undefined
+  return table && isEditableTable(table, p.ancestors.slice(0, i), source) ? table : undefined
+}
+
+/** The source of an empty copy of an element: its start tag without the id attribute, and its end tag. */
+function emptyCopy(
+  node: WElement,
+  source: string,
+  at: number,
+  chain: Chain,
+  newId: number,
+): { readonly text: string; readonly node: WElement } {
+  if (!node.startTag || !node.endTag) throw new BlockError('Mend: a cell or row without both tags')
+  const tag = node.startTag
+  const i = node.attrs.findIndex((a) => a.name === 'id' && a.namespace === undefined)
+  const r = i >= 0 ? node.attrRanges?.[i] : undefined
+  if (i >= 0 && !r) throw new BlockError('Mend: no source range for an id attribute')
+  let stripStart = r?.start ?? tag.end
+  while (r && stripStart > tag.start && /[ \t\n\f\r]/.test(source[stripStart - 1] ?? ''))
+    stripStart -= 1
+  const strip = r ? { start: stripStart, end: r.end } : undefined
+  const startText = strip
+    ? source.slice(tag.start, strip.start) + source.slice(strip.end, tag.end)
+    : source.slice(tag.start, tag.end)
+  const endText = source.slice(node.endTag.start, node.endTag.end)
+  const toNew = (pos: number): number =>
+    at + (pos - tag.start) - (strip && pos >= strip.end ? strip.end - strip.start : 0)
+  const keep = node.attrs.map((_, k) => k !== i)
+  const startEnd = at + startText.length
+  return {
+    text: startText + endText,
+    node: {
+      kind: 'element',
+      chain,
+      el: node.el,
+      attrs: node.attrs.filter((_, k) => keep[k]),
+      startTag: { start: at, end: startEnd },
+      endTag: { start: startEnd, end: startEnd + endText.length },
+      ...(node.attrRanges
+        ? {
+            attrRanges: node.attrRanges
+              .filter((_, k) => keep[k])
+              .map((x) => x && { start: toNew(x.start), end: toNew(x.end) }),
+          }
+        : {}),
+      children: [
+        {
+          kind: 'text',
+          chain,
+          record: undefined,
+          newId,
+          value: '',
+          start: startEnd,
+          end: startEnd,
+          virtual: true,
+        },
+      ],
+    },
+  }
+}
+
+function insertRowAt(state: State, p: Place, id: number): Step {
+  const { source } = state
+  const row = p.node
+  if (!row.endTag) throw new BlockError('Mend: a row without both tags')
+  const range = rangeOf(row)
+  // The line break before the row, or (for the first row of an implicit tbody) the one after it.
+  const next = p.siblings[p.index + 1]
+  const sep =
+    separatorBefore(p.siblings[p.index - 1], source) ??
+    (next?.kind === 'text' && !next.virtual ? separatorIn(source, next.start, next.end) : undefined)
+  const sepText = sep?.text ?? ''
+  const at = range.end
+  const chain: Chain = [id, ...row.chain]
+  const shell = emptyCopy(row, source, at + sepText.length, chain, 0)
+  const endText = source.slice(row.endTag.start, row.endTag.end)
+  const startText = shell.text.slice(0, shell.text.length - endText.length)
+  // The whitespace and empty cells of the row (comments are not copied; the whitespace around them joins).
+  let pos = at + sepText.length + startText.length
+  let inner = ''
+  const children: WNode[] = []
+  let cell = 0
+  for (const c of row.children) {
+    if (c.kind === 'text') {
+      const raw = source.slice(c.start, c.end)
+      const last = children[children.length - 1]
+      if (last?.kind === 'text') {
+        const joined = inner.slice(last.start - (pos - inner.length)) + raw
+        children[children.length - 1] = lineText(joined, last.start, last.chain)
+      } else {
+        children.push(lineText(raw, pos, chain))
+      }
+      inner += raw
+      pos += raw.length
+    } else if (c.kind === 'element') {
+      const made = emptyCopy(c, source, pos, [id, ...c.chain], -(cell + 1))
+      cell += 1
+      children.push(made.node)
+      inner += made.text
+      pos += made.text.length
+    }
+  }
+  const newRow: WElement = {
+    ...shell.node,
+    endTag: { start: pos, end: pos + endText.length },
+    children,
+  }
+  const line: WNode[] = sep ? [lineText(sep.text, at, chain)] : []
+  return insertAfter(state, p, p.index, at, sepText + startText + inner + endText, [
+    ...line,
+    newRow,
+  ])
+}
+
+/** Runs `stepFor` on the cell of the target's column in every row of its table, in order, as one step. */
+function eachCell(
+  state: State,
+  op: BlockOp,
+  what: string,
+  stepFor: (state: State, cell: Place, rowIndex: number) => Step,
+): Step {
+  const target = place(state.tree, op.target, what)
+  const table = CELLS.has(target.node.el.tagName)
+    ? editableTableOf(target, state.source)
+    : undefined
+  const row = target.ancestors[target.ancestors.length - 1]
+  if (!table || !row)
+    throw new BlockError(`Mend: the ${what} is not in a table whose columns can be edited`)
+  const column = cellsOf(row).indexOf(target.node)
+  const refs = rowsOf(table).map((r): ElementRef => {
+    const c = cellsOf(r)[column]
+    if (!c?.el.startTag) throw new BlockError(`Mend: a row has no cell for the ${what}`)
+    return { offset: c.el.startTag.start, copies: c.chain }
+  })
+  const start = state.source
+  let current = state
+  let patches: readonly Patch[] = []
+  refs.forEach((ref, i) => {
+    const step = stepFor(current, place(current.tree, ref, what), i)
+    patches = composePatches(start, patches, step.patches, step.state.source)
+    current = step.state
+  })
+  return { state: current, patches }
+}
+
+function applyOp(state: State, op: BlockOp): Step {
+  const what = describeRef(op, find(state.tree, op.target)?.node)
+  const p = place(state.tree, op.target, what)
+  const ancestors = p.ancestors.map((a) => a.el)
+  const isRow =
+    p.node.el.tagName === 'tr' &&
+    hasBothTags(p.node) &&
+    editableTableOf(p, state.source) !== undefined
+  switch (op.kind) {
+    case 'duplicate':
+      if (!isBlockCandidate(p.node.el, ancestors)) {
+        throw new BlockError(`Mend: the element of the ${what} is not a block`)
+      }
+      return duplicateAt(state, p, op.id, what)
+    case 'delete': {
+      if (!isBlockCandidate(p.node.el, ancestors) && !isRow) {
+        throw new BlockError(`Mend: the element of the ${what} is not a block`)
+      }
+      const table = isRow ? editableTableOf(p, state.source) : undefined
+      if (table && rowsOf(table).length <= 1)
+        throw new BlockError(`Mend: the ${what} would leave no row`)
+      return deleteAt(state, p)
+    }
+    case 'move':
+      if (!isBlockCandidate(p.node.el, ancestors) && !isRow) {
+        throw new BlockError(`Mend: the element of the ${what} is not a block`)
+      }
+      return moveAt(state, p, op.direction === 'up' ? -1 : 1, `${what} ${op.direction}`)
+    case 'insertRow':
+      if (!isRow)
+        throw new BlockError(`Mend: the element of the ${what} is not a row of an editable table`)
+      return insertRowAt(state, p, op.id)
+    case 'insertColumn':
+      return eachCell(state, op, what, (s, cell, rowIndex) => {
+        const at = rangeOf(cell.node).end
+        // The whitespace between this cell and the next one (or the previous one, for the last cell).
+        const next = cell.siblings[cell.index + 1]
+        const after = cell.siblings[cell.index + 2]
+        const prev = cell.siblings[cell.index - 1]
+        const gapNode =
+          next?.kind === 'text' && after?.kind === 'element'
+            ? next
+            : prev?.kind === 'text'
+              ? prev
+              : undefined
+        const gap =
+          gapNode?.kind === 'text' && !gapNode.virtual
+            ? s.source.slice(gapNode.start, gapNode.end)
+            : ''
+        const made = emptyCopy(
+          cell.node,
+          s.source,
+          at + gap.length,
+          [op.id, ...cell.node.chain],
+          -(rowIndex + 1),
+        )
+        const nodes: WNode[] = [...(gap ? [lineText(gap, at, [op.id])] : []), made.node]
+        return insertAfter(s, cell, cell.index, at, gap + made.text, nodes)
+      })
+    case 'deleteColumn':
+      return eachCell(state, op, what, (s, cell) => {
+        const row = cell.ancestors[cell.ancestors.length - 1]
+        if (!row || cellsOf(row).length <= 1)
+          throw new BlockError(`Mend: the ${what} would leave no cell`)
+        return deleteAt(s, cell)
+      })
+    case 'moveColumn':
+      return eachCell(state, op, what, (s, cell) =>
+        moveAt(s, cell, op.direction === 'left' ? -1 : 1, `${what} ${op.direction}`),
+      )
   }
 }
 
@@ -534,6 +839,61 @@ export function blockOptions(doc: MendDocument, offset: number): BlockOptions | 
     delete: true,
     moveUp: neighbor(siblings, index, -1, doc.source) !== undefined,
     moveDown: neighbor(siblings, index, 1, doc.source) !== undefined,
+  }
+}
+
+export type TableOptions =
+  | {
+      readonly kind: 'row'
+      readonly insert: boolean
+      readonly delete: boolean
+      readonly moveUp: boolean
+      readonly moveDown: boolean
+    }
+  | {
+      readonly kind: 'cell'
+      readonly insert: boolean
+      readonly delete: boolean
+      readonly moveLeft: boolean
+      readonly moveRight: boolean
+    }
+
+/**
+ * What table operations are possible on the row or cell of `doc` whose start tag begins at `offset` (by the same
+ * rules as applyBlocks), or undefined when it is not a row or cell of a table whose rows and columns can be edited.
+ */
+export function tableOptions(doc: MendDocument, offset: number): TableOptions | undefined {
+  let tree = workTrees.get(doc)
+  if (!tree) {
+    tree = fromDoc(doc.tree.children, doc)
+    workTrees.set(doc, tree)
+  }
+  const found = find(tree, { offset })
+  const table = found ? editableTableOf(found, doc.source) : undefined
+  if (!found || !table) return undefined
+  const parent = found.ancestors[found.ancestors.length - 1]
+  const siblings = parent ? parent.children : tree
+  const index = found.path[found.path.length - 1] ?? 0
+  const can = (step: -1 | 1): boolean => neighbor(siblings, index, step, doc.source) !== undefined
+  if (found.node.el.tagName === 'tr') {
+    return {
+      kind: 'row',
+      insert: true,
+      delete: rowsOf(table).length > 1,
+      moveUp: can(-1),
+      moveDown: can(1),
+    }
+  }
+  if (!CELLS.has(found.node.el.tagName) || !parent) return undefined
+  // A column moves only when every row has a cell to swap with (cells are checked column by column).
+  const column = cellsOf(parent).indexOf(found.node)
+  const width = cellsOf(parent).length
+  return {
+    kind: 'cell',
+    insert: true,
+    delete: width > 1,
+    moveLeft: column > 0 && can(-1),
+    moveRight: column < width - 1 && can(1),
   }
 }
 
@@ -594,7 +954,9 @@ const describeError = (error: unknown): string =>
 
 /** Applies block operations in order, verifies the result against the expected tree and rebuilds the document. */
 export function applyBlocks(doc: MendDocument, ops: readonly BlockOp[]): BlockResult {
-  const ids = ops.flatMap((o) => (o.kind === 'duplicate' ? [o.id] : []))
+  const ids = ops.flatMap((o) =>
+    o.kind === 'duplicate' || o.kind === 'insertRow' || o.kind === 'insertColumn' ? [o.id] : [],
+  )
   if (new Set(ids).size !== ids.length) {
     return {
       ok: false,
@@ -666,9 +1028,10 @@ export function applyBlocks(doc: MendDocument, ops: readonly BlockOp[]): BlockRe
   const records = new Map<string, number>()
   const keys = new Map<number, { readonly recordId: number; readonly copies: Chain }>()
   synthetic.forEach(({ text }, i) => {
-    if (!text.record) return
-    records.set(instanceKey(text.chain, text.record.id), i)
-    keys.set(i, { recordId: text.record.id, copies: text.chain })
+    const recordId = text.record?.id ?? text.newId
+    if (recordId === undefined) return
+    records.set(instanceKey(text.chain, recordId), i)
+    keys.set(i, { recordId, copies: text.chain })
   })
   const elements = new Map(
     elementsOf(tree).flatMap((e): [string, number][] =>

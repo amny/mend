@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <title>表の編集</title>
+</head>
+<body>
+  <table id="plain" class="grid">
+    <caption>料金表</caption>
+    <thead>
+      <tr><th>名前</th><th>価格</th><th>備考</th></tr>
+    </thead>
+    <tbody>
+      <tr id="row-a" class="odd">
+        <td id="cell-a1">りんご</td>
+        <td class="num">100</td>
+        <!-- 備考の列 -->
+        <td>赤い</td>
+      </tr>
+      <tr>
+        <td>みかん</td>
+        <td class="num">80</td>
+        <td>甘い</td>
+      </tr>
+    </tbody>
+  </table>
+  <table id="implicit">
+    <tr><td>一</td><td>二</td></tr>
+    <tr><td>三</td><td>四</td></tr>
+  </table>
+  <table id="span">
+    <tr><td colspan="2">結合</td></tr>
+    <tr><td>左</td><td>右</td></tr>
+  </table>
+  <table id="nested">
+    <tr><td><table><tr><td>内側</td></tr></table></td></tr>
+  </table>
+  <table id="open">
+    <tr><td>閉じない<td>セル</tr>
+  </table>
+</body>
+</html>

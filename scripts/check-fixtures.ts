@@ -64,6 +64,39 @@ const checks: Readonly<Record<string, readonly Check[]>> = {
       includesAll('<strong>強調</p>', 'AT&amp<em>;T</em>'),
     ],
   ],
+  'attributes.html': [
+    ...common,
+    ['uses LF only', (_b, t) => !t.includes('\r')],
+    [
+      'writes attributes with double, single and no quotes, bare, with a reference, an event handler and in SVG',
+      includesAll(
+        'class="lead note"',
+        "class='lead'",
+        'class=lead data-x = "spaced"',
+        '&amp;b=2',
+        'disabled>',
+        '<hr/>',
+        'onclick="alert(1)"',
+        'viewBox="0 0 10 10"',
+        'CLASS="Mixed"',
+      ),
+    ],
+  ],
+  'tables.html': [
+    ...common,
+    ['uses LF only', (_b, t) => !t.includes('\r')],
+    [
+      'contains editable tables and ones with colspan, a nested table and unclosed cells',
+      includesAll(
+        '<tr id="row-a" class="odd">',
+        '<!-- 備考の列 -->',
+        '<tr><td>一</td><td>二</td></tr>',
+        'colspan="2"',
+        '<td><table>',
+        '<td>閉じない<td>',
+      ),
+    ],
+  ],
   'blocks.html': [
     ...common,
     ['uses LF only', (_b, t) => !t.includes('\r')],

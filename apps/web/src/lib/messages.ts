@@ -58,6 +58,11 @@ export function saveErrorMessage(error: SaveError): Message {
         title: '保存を中止しました',
         body: `複製・削除・移動できない要素への操作が含まれていました。${unchanged}`,
       }
+    case 'invalid-attribute':
+      return {
+        title: '保存を中止しました',
+        body: `書き換えられない属性への変更が含まれていました（イベント属性、javascript: のURLなど）。${unchanged}`,
+      }
     case 'patch-failed':
     case 'rebase-failed':
       return {

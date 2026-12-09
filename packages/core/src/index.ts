@@ -16,13 +16,23 @@ export {
 } from './inline'
 export { applyPatches, composePatches, mapOffset } from './patch'
 export {
+  changedAttributes,
+  checkAttributeChange,
+  hasEditableAttributes,
+  isEditableAttributeName,
+  urlScheme,
+  type AttributeChange,
+} from './attributes'
+export {
   applyBlocks,
   BLOCK_TAGS,
   blockOptions,
   instanceKey,
   isBlockCandidate,
   lineBreakBefore,
+  tableOptions,
   type BlockOptions,
+  type TableOptions,
   type BlockResult,
   type BlockSuccess,
 } from './blocks'

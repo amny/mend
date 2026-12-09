@@ -1,4 +1,5 @@
 // The save pipeline (requirements 4.4): patch generation -> application -> verification -> next document.
+import { attributePatches, hasEditableAttributes, type AttributeChange } from './attributes'
 import { applyBlocks, instanceKey } from './blocks'
 import { buildDocument, parseSource } from './document'
 import { lineBreakMarkup } from './encodeEdit'
@@ -6,6 +7,7 @@ import { encodeInline, INLINE_TAGS, isUnchangedContent, toInlineNodes } from './
 import type { RebasePart } from './document'
 import { applyPatches, composePatches, mapOffset } from './patch'
 import type {
+  AttributeEdit,
   BlockOp,
   DocElement,
   ElementRef,
@@ -23,6 +25,8 @@ export type SaveErrorCode =
   | 'non-editable'
   | 'non-removable'
   | 'non-block'
+  /** An attribute edit is not allowed (event handlers, javascript: URLs, elements without a start tag, ...). */
+  | 'invalid-attribute'
   | 'encode-failed'
   | 'patch-failed'
   | 'verification-failed'
@@ -144,6 +148,7 @@ type TextSaveResult =
  *                  stay)
  * @param blocks    block operations (Phase 3), applied in order before the text edits. Edits and removals of texts
  *                  and elements in copies name them with `copies`.
+ * @param attributes attribute changes (Phase 4), the last one per element and name wins
  */
 export function prepareSave(
   doc: MendDocument,
@@ -151,11 +156,16 @@ export function prepareSave(
   options: SaveOptions = {},
   removals: readonly (number | ElementRef)[] = [],
   blocks: readonly BlockOp[] = [],
+  attributes: readonly AttributeEdit[] = [],
 ): SaveResult {
   const refs = removals.map((r): ElementRef => (typeof r === 'number' ? { offset: r } : r))
   const inCopy = (copies: readonly number[] | undefined): boolean => (copies?.length ?? 0) > 0
   if (blocks.length === 0) {
-    if (edits.some((e) => inCopy(e.copies)) || refs.some((r) => inCopy(r.copies))) {
+    if (
+      edits.some((e) => inCopy(e.copies)) ||
+      refs.some((r) => inCopy(r.copies)) ||
+      attributes.some((a) => inCopy(a.element.copies))
+    ) {
       return fail('unknown-record', 'Edits of copies were given without block operations')
     }
     const result = prepareTextSave(
@@ -163,6 +173,7 @@ export function prepareSave(
       edits,
       options,
       refs.map((r) => r.offset),
+      attributes.map((a) => ({ offset: a.element.offset, name: a.name, value: a.value })),
     )
     if (!result.ok) return result
     return {
@@ -202,7 +213,24 @@ export function prepareSave(
     }
     mappedRemovals.push(offset)
   }
-  const result = prepareTextSave(blocked.document, mappedEdits, options, mappedRemovals)
+  const mappedAttributes: OffsetChange[] = []
+  for (const a of attributes) {
+    const offset = blocked.elements.get(instanceKey(a.element.copies, a.element.offset))
+    if (offset === undefined) {
+      return fail(
+        'invalid-attribute',
+        `The element at source offset ${a.element.offset} is gone after the block operations`,
+      )
+    }
+    mappedAttributes.push({ offset, name: a.name, value: a.value })
+  }
+  const result = prepareTextSave(
+    blocked.document,
+    mappedEdits,
+    options,
+    mappedRemovals,
+    mappedAttributes,
+  )
   if (!result.ok) return result
   let patches: readonly Patch[]
   try {
@@ -232,11 +260,60 @@ export function prepareSave(
   }
 }
 
+/** An attribute change of the element whose start tag begins at `offset`. */
+interface OffsetChange extends AttributeChange {
+  readonly offset: number
+}
+
+/** The element whose start tag begins at `offset` and its ancestors (outermost first), when there is exactly one. */
+function elementWithAncestors(
+  nodes: readonly DocNode[],
+  offset: number,
+  ancestors: readonly DocElement[] = [],
+): { readonly el: DocElement; readonly ancestors: readonly DocElement[] }[] {
+  return nodes.flatMap((n) =>
+    n.kind === 'element'
+      ? [
+          ...(n.startTag?.start === offset ? [{ el: n, ancestors }] : []),
+          ...elementWithAncestors(n.children, offset, [...ancestors, n]),
+        ]
+      : [],
+  )
+}
+
+/** The attribute changes per element (the last one per name wins) and their patches. */
+function attributeEdits(
+  doc: MendDocument,
+  changes: readonly OffsetChange[],
+  removed: ReadonlySet<number>,
+): { readonly byElement: Map<number, AttributeChange[]>; readonly patches: Patch[] } {
+  const byElement = new Map<number, AttributeChange[]>()
+  for (const c of changes) {
+    const list = (byElement.get(c.offset) ?? []).filter((x) => x.name !== c.name)
+    byElement.set(c.offset, [...list, { name: c.name, value: c.value }])
+  }
+  const patches = [...byElement].flatMap(([offset, list]) => {
+    const found = elementWithAncestors(doc.tree.children, offset)
+    const [only] = found
+    if (found.length !== 1 || !only || !hasEditableAttributes(only.el, only.ancestors)) {
+      throw new Error(
+        `Mend: the attributes of the element at source offset ${offset} cannot be edited`,
+      )
+    }
+    if (removed.has(offset)) {
+      throw new Error(`Mend: the tags of the element at source offset ${offset} are removed`)
+    }
+    return attributePatches(doc.source, only.el, list)
+  })
+  return { byElement, patches }
+}
+
 function prepareTextSave(
   doc: MendDocument,
   edits: readonly TextEdit[],
   options: SaveOptions,
   removals: readonly number[],
+  attributeChanges: readonly OffsetChange[] = [],
 ): TextSaveResult {
   const latest = new Map(edits.map((e) => [e.recordId, e]))
   let tagPatches: Patch[]
@@ -246,6 +323,12 @@ function prepareTextSave(
     return fail('non-removable', describeError(error))
   }
   const removed = new Set(removals)
+  let attrs: ReturnType<typeof attributeEdits>
+  try {
+    attrs = attributeEdits(doc, attributeChanges, removed)
+  } catch (error: unknown) {
+    return fail('invalid-attribute', describeError(error))
+  }
 
   const patches: Patch[] = []
   const expectedValues = new Map<number, InlineNodes>()
@@ -271,7 +354,11 @@ function prepareTextSave(
     }
   }
 
-  const allPatches = foldInsertions(tagPatches, patches)
+  const textAndTags = foldInsertions(tagPatches, patches)
+  const allPatches =
+    attrs.patches.length === 0
+      ? textAndTags
+      : [...textAndTags, ...attrs.patches].sort((a, b) => a.start - b.start || a.end - b.end)
   const finalPatches = options.fault ? injectFault(allPatches, doc) : allPatches
   let source: string
   try {
@@ -281,7 +368,15 @@ function prepareTextSave(
   }
 
   const parsed = parseSource(source)
-  const verification = verifySave(doc, source, expectedValues, finalPatches, parsed, removed)
+  const verification = verifySave(
+    doc,
+    source,
+    expectedValues,
+    finalPatches,
+    parsed,
+    removed,
+    attrs.byElement,
+  )
   if (!verification.ok) {
     return fail(
       'verification-failed',
