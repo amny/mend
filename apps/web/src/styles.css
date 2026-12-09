@@ -328,6 +328,36 @@ kbd {
   margin-left: 6px;
 }
 
+/* Narrow windows: the block buttons (Phase 3) made the top bar wider; keep the file name visible down to 1024px. */
+@media (max-width: 1279px) {
+  .topbar {
+    gap: 4px;
+    padding: 10px 14px;
+  }
+  .topbar-divider {
+    margin: 0 5px;
+  }
+  .segmented {
+    margin-right: 4px;
+  }
+  .segmented button {
+    padding: 0 10px;
+  }
+  .topbar .button {
+    margin-left: 4px;
+  }
+  .topbar .button kbd,
+  .dirty-badge-label {
+    display: none;
+  }
+  .file-name {
+    min-width: 60px;
+  }
+}
+.icon-button {
+  flex-shrink: 0;
+}
+
 .workspace {
   display: grid;
   grid-template-columns: 260px 1fr;
@@ -386,6 +416,16 @@ kbd {
 .change-label {
   font-size: 12px;
   color: var(--text-muted);
+}
+.change-badge {
+  display: inline-block;
+  margin-right: 6px;
+  padding: 0 6px;
+  border-radius: 4px;
+  background: var(--accent-soft);
+  color: var(--accent-strong);
+  font-size: 11px;
+  font-weight: 600;
 }
 .change-before,
 .change-after {
@@ -498,6 +538,37 @@ kbd {
 }
 .statusbar-spacer {
   flex: 1;
+}
+.block-path {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+}
+.block-path-separator {
+  margin: 0 2px;
+}
+.block-path-button {
+  padding: 1px 4px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: inherit;
+  font:
+    12px/16px ui-monospace,
+    SFMono-Regular,
+    Menlo,
+    monospace;
+  cursor: pointer;
+}
+.block-path-button:hover {
+  background: var(--accent-soft);
+}
+.block-path-button[aria-current='true'] {
+  background: var(--accent-soft);
+  color: var(--accent-strong);
+  font-weight: 600;
 }
 .status-caret {
   overflow: hidden;

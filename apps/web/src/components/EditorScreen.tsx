@@ -5,6 +5,9 @@ import { parseDocument, type InlineTag, type SaveError } from '@mend/core'
 import {
   createEditor,
   createPreview,
+  type BlockAction,
+  type BlockState,
+  type ChangeEntry,
   type EditorState,
   type MendEditor,
   type PreparedSave,
@@ -27,6 +30,7 @@ import {
   type Message,
 } from '../lib/messages'
 import { consumeSaveFault } from '../testHooks'
+import { BlockPath, BlockToolbar } from './BlockToolbar'
 import { ChangeList } from './ChangeList'
 import { Dialog, Toast } from './Dialog'
 import { FormatToolbar } from './FormatToolbar'
@@ -54,6 +58,15 @@ type Modal =
   | { readonly kind: 'link' }
 
 const ROOT_PATH = '(document)'
+
+const NO_BLOCK: BlockState = {
+  path: [],
+  level: -1,
+  canDuplicate: false,
+  canDelete: false,
+  canMoveUp: false,
+  canMoveDown: false,
+}
 
 const errorMessage = (error: unknown, fallbackTitle: string): Message => {
   if (error instanceof FileError) return fileErrorMessage(error.code, error.fileName)
@@ -125,6 +138,8 @@ export function EditorScreen({
   const runSave = useCallback(async (task: () => Promise<void>): Promise<void> => {
     if (savingRef.current) return
     savingRef.current = true
+    // Block operations would change what the save writes (unlocked by the effect below).
+    editorRef.current?.setBlockLocked(true)
     setSaving(true)
     try {
       await task()
@@ -197,6 +212,26 @@ export function EditorScreen({
     })
   }
 
+  // --- Block operations (Phase 3) ---
+  const blockAction = (action: BlockAction): void => {
+    const editor = editorRef.current
+    if (!editor) return
+    editor.blockAction(action)
+    editor.focus()
+  }
+
+  const revertChange = (change: ChangeEntry): void => {
+    const editor = editorRef.current
+    if (!editor || editor.revertChange(change.id) || change.kind !== 'block') return
+    setModal({
+      kind: 'message',
+      message: {
+        title: 'この変更は戻せません',
+        body: '後から行った操作（複製したコピーの移動や削除など）が、この操作を使っています。先にそちらを戻してください。',
+      },
+    })
+  }
+
   const commands = useRef<Record<Shortcut, () => void>>({
     save: () => {},
     saveAs: () => {},
@@ -257,6 +292,13 @@ export function EditorScreen({
     }
   }, [])
 
+  // A prepared save waits for the user's answer while the conflict dialog is open: keep the block operations.
+  const blockLocked = saving || modal?.kind === 'conflict'
+  const editorReady = state !== null
+  useEffect(() => {
+    if (editorReady) editorRef.current?.setBlockLocked(blockLocked)
+  }, [blockLocked, editorReady])
+
   const dirty = (state?.changes.length ?? 0) > 0
   useEffect(() => onDirtyChange(dirty), [dirty, onDirtyChange])
 
@@ -311,7 +353,12 @@ export function EditorScreen({
         </button>
         <span className="topbar-divider" />
         <span className="file-name">{file.name}</span>
-        {dirty && <span className="dirty-badge">未保存の変更 {changes.length}件</span>}
+        {dirty && (
+          <span className="dirty-badge" title={`未保存の変更 ${changes.length}件`}>
+            <span className="dirty-badge-label">未保存の変更 </span>
+            {changes.length}件
+          </span>
+        )}
         <div className="topbar-spacer" />
         <div className="segmented" role="tablist" aria-label="表示の切り替え">
           {(['edit', 'preview'] as const).map((m) => (
@@ -331,6 +378,12 @@ export function EditorScreen({
           formatting={state?.formatting ?? { canWrap: false, active: {} }}
           disabled={!state || readOnly !== null || mode !== 'edit'}
           onToggle={toggleFormat}
+        />
+        <span className="topbar-divider" />
+        <BlockToolbar
+          block={state?.block ?? NO_BLOCK}
+          disabled={!state || readOnly !== null || mode !== 'edit' || blockLocked}
+          onAction={blockAction}
         />
         <span className="topbar-divider" />
         <button
@@ -390,7 +443,7 @@ export function EditorScreen({
             setMode('edit')
             editorRef.current?.revealChange(id)
           }}
-          onRevert={(id) => editorRef.current?.revertChange(id)}
+          onRevert={revertChange}
         />
         <main className="canvas">
           {readOnly && (
@@ -443,6 +496,15 @@ export function EditorScreen({
         <span>{encodingLabel(file.hasBom, file.source)}</span>
         {unmappable > 0 && <span>編集できないテキスト {unmappable}箇所</span>}
         <span className="statusbar-spacer" />
+        {mode === 'edit' && state && readOnly === null && (
+          <BlockPath
+            block={state.block}
+            onLevel={(level) => {
+              editorRef.current?.setBlockLevel(level)
+              editorRef.current?.focus()
+            }}
+          />
+        )}
         {caret && <span className="status-caret">{caretLocation(caret)}</span>}
       </footer>
 

@@ -240,3 +240,64 @@ test('copies are plain elements after saving and can be edited and moved again',
   )
   expect((await state(page)).readOnly).toBeNull()
 })
+
+test('shortcuts: Alt+Up/Down move, Alt+Shift+Down duplicates, Ctrl+Shift+K deletes', async ({
+  page,
+}) => {
+  await open(page, FIXTURE)
+  await caret(page, '#sec p', '段落一', 1)
+  await page.keyboard.press('Alt+ArrowDown')
+  expect(await frame(page).locator('#sec p').allTextContents()).toEqual(['段落二。', '段落一。'])
+  await page.keyboard.press('Alt+ArrowUp')
+  expect(await frame(page).locator('#sec p').allTextContents()).toEqual(['段落一。', '段落二。'])
+  await page.keyboard.press('Alt+Shift+ArrowDown')
+  expect(await frame(page).locator('#sec p').allTextContents()).toEqual([
+    '段落一。',
+    '段落一。',
+    '段落二。',
+  ])
+  // The caret is in the copy: Ctrl+Shift+K deletes it (Ctrl+K stays the link).
+  await page.keyboard.press('ControlOrMeta+Shift+K')
+  expect(await frame(page).locator('#sec p').allTextContents()).toEqual(['段落一。', '段落二。'])
+  expect((await state(page)).changes.map((c) => c.action)).toEqual([
+    'moveDown',
+    'moveUp',
+    'duplicate',
+    'delete',
+  ])
+  for (let i = 0; i < 4; i++) await page.keyboard.press('ControlOrMeta+z')
+  const { bytes } = await saveOk(page)
+  expect(bytes.equals(fixtureBytes(FIXTURE))).toBe(true)
+})
+
+test('setBlockLocked: block operations, their undo and taking them back wait for the unlock', async ({
+  page,
+}) => {
+  await open(page, FIXTURE)
+  await caret(page, '#list li', '一つ目', 1)
+  await act(page, 'duplicate')
+  await page.evaluate(() => window.mendTest.editor().setBlockLocked(true))
+  expect((await state(page)).block).toMatchObject({
+    path: ['li'],
+    canDuplicate: false,
+    canDelete: false,
+    canMoveUp: false,
+    canMoveDown: false,
+  })
+  expect(await act(page, 'moveDown')).toBe(false)
+  expect(await page.evaluate(() => window.mendTest.editor().revertChange('block:1'))).toBe(false)
+  await page.keyboard.press('ControlOrMeta+z')
+  expect(await frame(page).locator('#list li').count()).toBe(4)
+  // Text editing goes on.
+  await page.keyboard.type('写')
+  expect(await frame(page).locator('#list li').nth(1).textContent()).toBe('写一つ目の項目')
+  await page.evaluate(() => window.mendTest.editor().setBlockLocked(false))
+  expect(await act(page, 'moveDown')).toBe(true)
+  expect(await frame(page).locator('#list li').allTextContents()).toEqual([
+    '一つ目の項目',
+    '二つ目 & 項目',
+    '写一つ目の項目',
+    '三つ目の項目',
+  ])
+  expect((await state(page)).readOnly).toBeNull()
+})

@@ -1,6 +1,7 @@
 // Side panel: unsaved changes per text node, with "この変更を戻す" (E-06).
 import type { ReactElement } from 'react'
 import type { ChangeEntry } from '@mend/editor'
+import { blockActionLabel } from '../lib/blocks'
 import { visibleText } from '../lib/format'
 import { ShieldIcon } from './Icons'
 
@@ -10,7 +11,7 @@ export interface ChangeListProps {
   readonly activeId: string | null
   readonly readOnly: boolean
   readonly onReveal: (id: string) => void
-  readonly onRevert: (id: string) => void
+  readonly onRevert: (change: ChangeEntry) => void
 }
 
 export function ChangeList({
@@ -44,16 +45,26 @@ export function ChangeList({
                   }
                 }}
               >
-                <div className="change-label">{c.label}</div>
-                <del className="change-before">{visibleText(c.before)}</del>
-                <ins className="change-after">{visibleText(c.after)}</ins>
+                <div className="change-label">
+                  {c.kind === 'block' && c.action && (
+                    <span className="change-badge">{blockActionLabel(c.action)}</span>
+                  )}
+                  {c.label}
+                </div>
+                {/* A copy has no "before", a deletion no "after" (the other side says what it was). */}
+                {(c.kind !== 'block' || c.before !== '') && (
+                  <del className="change-before">{visibleText(c.before)}</del>
+                )}
+                {(c.kind !== 'block' || c.after !== '') && (
+                  <ins className="change-after">{visibleText(c.after)}</ins>
+                )}
                 {!readOnly && (
                   <button
                     type="button"
                     className="link-button"
                     onClick={(e) => {
                       e.stopPropagation()
-                      onRevert(c.id)
+                      onRevert(c)
                     }}
                   >
                     この変更を戻す

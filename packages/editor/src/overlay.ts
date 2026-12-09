@@ -1,5 +1,5 @@
-// Hover frame and element label, drawn in the parent page on top of the iframe (V-03, V-04).
-// Nothing is added to the iframe DOM.
+// Hover frame and element label, and the frame of the block the block operations act on (Phase 3), drawn in the
+// parent page on top of the iframe (V-03, V-04). Nothing is added to the iframe DOM.
 
 export interface Overlay {
   /** `rect` is in the iframe viewport's coordinates. */
@@ -9,16 +9,23 @@ export interface Overlay {
 
 const ACCENT = '#2FA39A'
 
-export function createOverlay(layer: HTMLElement, frame: HTMLIFrameElement): Overlay {
+/** 'hover': the element under the mouse; 'block': the chosen block (dashed, no fill). */
+export type OverlayKind = 'hover' | 'block'
+
+export function createOverlay(
+  layer: HTMLElement,
+  frame: HTMLIFrameElement,
+  kind: OverlayKind = 'hover',
+): Overlay {
   const doc = layer.ownerDocument
   const box = doc.createElement('div')
-  box.dataset.mendOverlay = 'hover'
+  box.dataset.mendOverlay = kind
   Object.assign(box.style, {
     position: 'absolute',
     display: 'none',
-    border: `1.5px solid ${ACCENT}`,
+    border: `1.5px ${kind === 'block' ? 'dashed' : 'solid'} ${ACCENT}`,
     borderRadius: '3px',
-    background: 'rgba(47, 163, 154, 0.06)',
+    background: kind === 'block' ? 'transparent' : 'rgba(47, 163, 154, 0.06)',
     pointerEvents: 'none',
     boxSizing: 'border-box',
   })
@@ -29,8 +36,9 @@ export function createOverlay(layer: HTMLElement, frame: HTMLIFrameElement): Ove
     bottom: '100%',
     padding: '1px 6px',
     font: '11px/16px ui-monospace, SFMono-Regular, Menlo, monospace',
-    color: '#FFFFFF',
-    background: ACCENT,
+    color: kind === 'block' ? ACCENT : '#FFFFFF',
+    background: kind === 'block' ? '#FFFFFF' : ACCENT,
+    border: kind === 'block' ? `1px solid ${ACCENT}` : '0',
     borderRadius: '3px 3px 0 0',
     whiteSpace: 'nowrap',
   })

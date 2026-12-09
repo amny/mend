@@ -195,6 +195,11 @@ export interface MendEditor {
    * was done (no block, or core refuses the operation).
    */
   readonly blockAction: (action: BlockAction) => boolean
+  /**
+   * Phase 3: while true, block operations, taking them back and undo/redo of them do nothing (call it around writing
+   * a save: they would change what the save wrote). Text editing goes on.
+   */
+  readonly setBlockLocked: (locked: boolean) => void
   /** E-06: scrolls to a change (ChangeEntry.id) and puts the caret or selection at it. */
   readonly revealChange: (id: string) => void
   /**
@@ -356,6 +361,7 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
   wrapper.append(frame, layer)
   container.append(wrapper)
   const overlay = createOverlay(layer, frame)
+  const blockFrame = createOverlay(layer, frame, 'block')
 
   let frameUrl = htmlBlobUrl(options.document.source)
   await loadFrame(frame, frameUrl)
@@ -392,6 +398,10 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
   /** The chosen block: an index into the blocks around the selection, reset when the innermost one changes. */
   let blockLevel = 0
   let blockInnermost: Element | undefined
+  /** The block the frame is drawn around (the chosen block at the last emit). */
+  let framedBlock: Element | undefined
+  /** While a save is being written (setBlockLocked): block operations would change what the save wrote. */
+  let blockLocked = false
   let map: NodeMap = emptyNodeMap()
   let history: History<Text, Element> = emptyHistory()
   /** <br> elements this editor inserted (Shift+Enter) that are not in the source of truth yet. */
@@ -1305,14 +1315,24 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
   const blockInfo = (): BlockState => {
     const around = blocksAround()
     const chosen = chosenBlock(around)
+    const can = (allowed: boolean | undefined): boolean => !blockLocked && (allowed ?? false)
     return {
       path: around.map((b) => elementLabel(b.element)),
       level: chosen ? around.indexOf(chosen) : -1,
-      canDuplicate: chosen?.options.duplicate ?? false,
-      canDelete: chosen?.options.delete ?? false,
-      canMoveUp: chosen?.options.moveUp ?? false,
-      canMoveDown: chosen?.options.moveDown ?? false,
+      canDuplicate: can(chosen?.options.duplicate),
+      canDelete: can(chosen?.options.delete),
+      canMoveUp: can(chosen?.options.moveUp),
+      canMoveDown: can(chosen?.options.moveDown),
     }
+  }
+
+  /** Draws the frame around the chosen block (or hides it). */
+  const updateBlockFrame = (): void => {
+    const el =
+      readOnly === null && frame.contentDocument === doc ? chosenBlock()?.element : undefined
+    framedBlock = el
+    if (el?.isConnected) blockFrame.show(el.getBoundingClientRect(), elementLabel(el))
+    else blockFrame.hide()
   }
 
   /** "<li>一つ目の項目</li>": the tag and the start of the text of a block, for the change list. */
@@ -1323,7 +1343,7 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
   }
 
   const blockAction = (action: BlockAction): boolean => {
-    if (readOnly !== null || composing) return false
+    if (readOnly !== null || composing || blockLocked) return false
     flush()
     const chosen = chosenBlock()
     if (!chosen) return false
@@ -1420,8 +1440,12 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
     emit()
   }
 
+  /** Block entries change the block operations, which must not change while a save is being written. */
+  const lockedEntry = (e: Entry | undefined): boolean =>
+    blockLocked && (e?.kind === 'block' || e?.kind === 'unblock')
+
   const undo = (): void => {
-    if (composing) return
+    if (composing || lockedEntry(history.undo[history.undo.length - 1])) return
     flush()
     const step = undoStep(history)
     if (!step) return
@@ -1431,7 +1455,7 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
   }
 
   const redo = (): void => {
-    if (composing) return
+    if (composing || lockedEntry(history.redo[history.redo.length - 1])) return
     flush()
     const step = redoStep(history)
     if (!step) return
@@ -1686,8 +1710,23 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
   }
 
   const onKeyDown = (e: KeyboardEvent): void => {
-    if (e.isComposing || !(e.ctrlKey || e.metaKey) || e.altKey) return
+    if (e.isComposing) return
+    // Phase 3: Alt+Up / Alt+Down move the chosen block, Alt+Shift+Down duplicates it.
+    if (e.altKey && !e.ctrlKey && !e.metaKey && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
+      const down = e.key === 'ArrowDown'
+      if (e.shiftKey && !down) return
+      e.preventDefault()
+      blockAction(e.shiftKey ? 'duplicate' : down ? 'moveDown' : 'moveUp')
+      return
+    }
+    if (!(e.ctrlKey || e.metaKey) || e.altKey) return
     const key = e.key.toLowerCase()
+    if (key === 'k' && e.shiftKey) {
+      // Ctrl+Shift+K deletes the chosen block (Ctrl+K is the link).
+      e.preventDefault()
+      blockAction('delete')
+      return
+    }
     if (key === 'z' || key === 'y') {
       e.preventDefault()
       if (key === 'z' && !e.shiftKey) undo()
@@ -1733,7 +1772,8 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
     if (
       editable !== caretNode ||
       !sameFormatting(formattingInfo(), state.formatting) ||
-      !sameBlock(blockInfo(), state.block)
+      !sameBlock(blockInfo(), state.block) ||
+      chosenBlock()?.element !== framedBlock
     ) {
       caretNode = editable
       emit(false)
@@ -1986,6 +2026,8 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
         id,
         d?.startTag?.start ??
           (place ? positionAt(place.parent, place.index) : undefined) ??
+          // A copy deleted later: where the block it was made from is.
+          (op.kind === 'duplicate' ? view.elementOf(op.target)?.startTag?.start : undefined) ??
           Number.MAX_SAFE_INTEGER,
       )
       const recordId = d ? firstRecord(d.children) : -1
@@ -2050,6 +2092,7 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
       block: blockInfo(),
     }
     updateHighlights(changes)
+    updateBlockFrame()
     listeners.forEach((l) => l(state))
   }
 
@@ -2057,6 +2100,7 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
     readOnly = reason
     doc.designMode = 'off'
     overlay.hide()
+    blockFrame.hide()
     console.warn(`Mend: editing disabled (${reason.code}): ${reason.detail}`)
   }
 
@@ -2080,6 +2124,14 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
     on('mouseleave', () => overlay.hide(), false)
     targetWin.addEventListener('scroll', overlay.hide)
     docCleanups.push(() => targetWin.removeEventListener('scroll', overlay.hide))
+    // The block frame follows the block (passive: drawn in the parent page, nothing in the iframe changes).
+    const follow = (): void => updateBlockFrame()
+    targetWin.addEventListener('scroll', follow, { passive: true })
+    targetWin.addEventListener('resize', follow)
+    docCleanups.push(() => {
+      targetWin.removeEventListener('scroll', follow)
+      targetWin.removeEventListener('resize', follow)
+    })
     const sheet = new targetWin.CSSStyleSheet()
     sheet.replaceSync(HIGHLIGHT_CSS)
     target.adoptedStyleSheets = [...target.adoptedStyleSheets, sheet]
@@ -2308,10 +2360,16 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
       emit(false)
     },
     blockAction,
+    setBlockLocked: (locked) => {
+      if (blockLocked === locked) return
+      blockLocked = locked
+      emit(false)
+    },
     revertChange: (changeId) => {
       if (readOnly !== null || composing) return false
       const block = blockOpOf(changeId)
       if (block) {
+        if (blockLocked) return false
         flush()
         const ok = revertBlock(block.index)
         const entry = history.undo[history.undo.length - 1]

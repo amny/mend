@@ -133,3 +133,34 @@ export const LinkIcon = (): ReactElement => (
     <path d="M14 10a4.5 4.5 0 0 0-6.4 0l-3 3a4.5 4.5 0 0 0 6.4 6.4l1-1" />
   </Icon>
 )
+
+export const DuplicateIcon = (): ReactElement => (
+  <Icon>
+    <rect x="8" y="8" width="12" height="12" rx="2" />
+    <path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2" />
+  </Icon>
+)
+
+export const TrashIcon = (): ReactElement => (
+  <Icon>
+    <path d="M4 7h16" />
+    <path d="M10 11v6" />
+    <path d="M14 11v6" />
+    <path d="M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12" />
+    <path d="M9 7V5a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2" />
+  </Icon>
+)
+
+export const MoveUpIcon = (): ReactElement => (
+  <Icon>
+    <path d="M12 19V5" />
+    <path d="m6 11 6-6 6 6" />
+  </Icon>
+)
+
+export const MoveDownIcon = (): ReactElement => (
+  <Icon>
+    <path d="M12 5v14" />
+    <path d="m18 13-6 6-6-6" />
+  </Icon>
+)
