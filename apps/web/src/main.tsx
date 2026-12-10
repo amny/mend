@@ -36,6 +36,11 @@ const afterSave: AfterSaveHook = (saved) =>
 
 createRoot(rootElement).render(
   <StrictMode>
-    <App adapter={createWebFileAdapter()} recentFiles={createRecentFiles()} afterSave={afterSave} />
+    <App
+      adapter={createWebFileAdapter()}
+      recentFiles={createRecentFiles()}
+      afterSave={afterSave}
+      history={fileHistory}
+    />
   </StrictMode>,
 )

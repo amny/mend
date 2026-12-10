@@ -1,10 +1,11 @@
 // Screens, opening files (F-01, F-06), unsaved-changes warnings (F-04) and the window title.
 import { useCallback, useEffect, useRef, useState, type DragEvent, type ReactElement } from 'react'
 import { Dialog } from './components/Dialog'
-import { EditorScreen } from './components/EditorScreen'
+import { EditorScreen, type ToastMessage } from './components/EditorScreen'
 import { WarningIcon } from './components/Icons'
 import { StartScreen } from './components/StartScreen'
 import { FileError, type AfterSaveHook, type FileAdapter, type OpenedFile } from './lib/fileAdapter'
+import type { FileHistory } from './lib/fileHistory'
 import { fileErrorMessage, type Message } from './lib/messages'
 import type { RecentFile, RecentFiles } from './lib/recentFiles'
 
@@ -12,12 +13,15 @@ export interface AppProps {
   readonly adapter: FileAdapter
   readonly recentFiles: RecentFiles
   readonly afterSave: AfterSaveHook
+  readonly history: FileHistory
 }
 
 interface Session {
   readonly file: OpenedFile
   /** Changes for every newly opened file, so the editor is created again. */
   readonly key: number
+  /** Shown when the editor opens (after restoring a version). */
+  readonly toast?: ToastMessage
 }
 
 type Loader = () => Promise<OpenedFile | null>
@@ -38,7 +42,7 @@ function loaderFromDrop(e: DragEvent<HTMLElement>, adapter: FileAdapter): Loader
   }
 }
 
-export function App({ adapter, recentFiles, afterSave }: AppProps): ReactElement {
+export function App({ adapter, recentFiles, afterSave, history }: AppProps): ReactElement {
   const [session, setSession] = useState<Session | null>(null)
   const [dirty, setDirty] = useState(false)
   const [recent, setRecent] = useState<readonly RecentFile[]>([])
@@ -138,6 +142,13 @@ export function App({ adapter, recentFiles, afterSave }: AppProps): ReactElement
           file={session.file}
           adapter={adapter}
           afterSave={afterSave}
+          history={history}
+          // A restored version is opened as a new file: new editor, new undo history.
+          onRestored={(restored, toast) => {
+            setDirty(false)
+            setSession({ file: restored, key: Date.now(), toast })
+          }}
+          {...(session.toast ? { initialToast: session.toast } : {})}
           onFileChange={onFileChange}
           onDirtyChange={setDirty}
           onHome={() =>

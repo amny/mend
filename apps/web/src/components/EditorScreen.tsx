@@ -1,5 +1,5 @@
-// Editor screen (docs/screens/editor.png): header, change list, editing view / preview, status bar and the
-// save flow (F-02 to F-05, S-03, S-04).
+// Editor screen (docs/screens/editor.png): header, change list, editing view / preview / history, status bar
+// and the save flow (F-02 to F-05, S-03, S-04), including restoring an earlier version (P5-3).
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactElement } from 'react'
 import { parseDocument, type InlineTag, type SaveError } from '@mend/core'
 import {
@@ -15,12 +15,15 @@ import {
   type Preview,
   type Shortcut,
 } from '@mend/editor'
+import type { Version } from '@mend/history'
 import {
   FileError,
   type AfterSaveHook,
   type FileAdapter,
   type OpenedFile,
 } from '../lib/fileAdapter'
+import { formatVersionDate } from '../lib/diffView'
+import { decodeVersion, type FileHistory } from '../lib/fileHistory'
 import { caretLocation, encodingLabel } from '../lib/format'
 import { formatAction } from '../lib/formatting'
 import {
@@ -36,6 +39,7 @@ import { BlockPath, BlockToolbar } from './BlockToolbar'
 import { ChangeList } from './ChangeList'
 import { Dialog, Toast } from './Dialog'
 import { FormatToolbar } from './FormatToolbar'
+import { useVersions, VersionList, VersionView } from './HistoryView'
 import { Logo, RedoIcon, RefreshIcon, SearchIcon, TagIcon, UndoIcon, WarningIcon } from './Icons'
 import { LinkDialog } from './LinkDialog'
 import { SearchBar } from './SearchBar'
@@ -45,13 +49,33 @@ export interface EditorScreenProps {
   readonly file: OpenedFile
   readonly adapter: FileAdapter
   readonly afterSave: AfterSaveHook
+  readonly history: FileHistory
+  /** An earlier version was written back: the file is opened again with it (P5-3). */
+  readonly onRestored: (file: OpenedFile, toast: ToastMessage) => void
+  /** Shown once when the screen opens (after a restore). */
+  readonly initialToast?: ToastMessage
   /** The file was saved (new timestamp, maybe a new handle after "別名で保存"). */
   readonly onFileChange: (file: OpenedFile) => void
   readonly onDirtyChange: (dirty: boolean) => void
   readonly onHome: () => void
 }
 
-type Mode = 'edit' | 'preview'
+export interface ToastMessage {
+  readonly title: string
+  readonly body: string
+}
+
+type Mode = 'edit' | 'preview' | 'history'
+
+const MODE_LABELS: Record<Mode, string> = { edit: '編集', preview: 'プレビュー', history: '履歴' }
+
+interface RestorePlan {
+  readonly version: Version
+  readonly source: string
+  readonly hasBom: boolean
+  /** The file changed on disk after it was opened or saved. */
+  readonly outside: boolean
+}
 
 type Modal =
   | { readonly kind: 'save-error'; readonly error: SaveError }
@@ -59,6 +83,8 @@ type Modal =
   | { readonly kind: 'message'; readonly message: Message }
   /** Asks for the URL of a new link around the selection (Phase 2). */
   | { readonly kind: 'link' }
+  | { readonly kind: 'restore'; readonly plan: RestorePlan }
+  | { readonly kind: 'remove-history'; readonly count: number }
 
 const ROOT_PATH = '(document)'
 
@@ -78,6 +104,9 @@ export function EditorScreen({
   file,
   adapter,
   afterSave,
+  history,
+  onRestored,
+  initialToast,
   onFileChange,
   onDirtyChange,
   onHome,
@@ -97,9 +126,12 @@ export function EditorScreen({
   const [searchFocus, setSearchFocus] = useState(0)
   const [activeChange, setActiveChange] = useState<string | null>(null)
   const [modal, setModal] = useState<Modal | null>(null)
-  const [toast, setToast] = useState<{ title: string; body: string } | null>(null)
+  const [toast, setToast] = useState<ToastMessage | null>(initialToast ?? null)
   const [saving, setSaving] = useState(false)
   const [panelOpen, setPanelOpen] = useState(false)
+  /** Changes when the history may have new versions (a save was recorded, the history was removed). */
+  const [historyToken, setHistoryToken] = useState(0)
+  const [selectedVersion, setSelectedVersion] = useState<string | null>(null)
 
   const doc = useMemo(() => parseDocument(initialSource), [initialSource])
   const unmappable = useMemo(
@@ -138,10 +170,17 @@ export function EditorScreen({
         changes: count,
         asNew: asNew || !current.handle,
         ...(onDisk ? { onDisk } : {}),
-      }).catch((error: unknown) => {
-        console.error('Mend: could not record the save in the history', error)
-        setToast({ title: '保存しました', body: `${body}履歴には残せませんでした。` })
-      })
+      }).then(
+        () => {
+          // A new version: the history shows it, as the latest, the next time it is read.
+          setSelectedVersion(null)
+          setHistoryToken((n) => n + 1)
+        },
+        (error: unknown) => {
+          console.error('Mend: could not record the save in the history', error)
+          setToast({ title: '保存しました', body: `${body}履歴には残せませんでした。` })
+        },
+      )
     },
     [adapter, afterSave, onFileChange],
   )
@@ -346,6 +385,94 @@ export function EditorScreen({
     return () => window.removeEventListener('keydown', onKey)
   }, [])
 
+  // --- History (P5-3): versions, restoring one, removing the history ---
+  const versionsState = useVersions(history, file.handle, mode === 'history', historyToken)
+  useEffect(() => {
+    if (versionsState.kind !== 'ready') return
+    const [latest] = versionsState.versions
+    if (!versionsState.versions.some((v) => v.oid === selectedVersion)) {
+      setSelectedVersion(latest?.oid ?? null)
+    }
+  }, [versionsState, selectedVersion])
+
+  const restoreBlocked = dirty
+    ? '未保存の変更があります。保存するか、変更を戻してから復元してください。'
+    : saving
+      ? '保存の途中です。'
+      : null
+
+  const prepareRestore = (version: Version): void => {
+    const current = fileRef.current
+    const handle = current.handle
+    if (!handle) return
+    void (async () => {
+      try {
+        // The check before writing: the version must come back byte for byte.
+        const decoded = decodeVersion(await history.readVersion(handle, version.oid))
+        if (!decoded) {
+          setModal({
+            kind: 'message',
+            message: {
+              title: 'この版には戻せません',
+              body: 'UTF-8 として読めないか、書き戻すと元のバイト列と一致しない版です。ファイルは書き換えていません。',
+            },
+          })
+          return
+        }
+        const outside = await adapter.modifiedOnDisk(current)
+        setModal({ kind: 'restore', plan: { version, ...decoded, outside } })
+      } catch (error: unknown) {
+        console.error('Mend: could not prepare the restore', error)
+        setModal({ kind: 'message', message: errorMessage(error, 'この版に戻せませんでした') })
+      }
+    })()
+  }
+
+  const restore = (plan: RestorePlan): Promise<void> =>
+    runSave(async () => {
+      const current = fileRef.current
+      // Checked again: the file may have changed while the dialog was open.
+      const onDisk = (await adapter.modifiedOnDisk(current))
+        ? await adapter.readBytes(current).catch((error: unknown) => {
+            console.error('Mend: could not read the file before restoring', error)
+            return undefined
+          })
+        : undefined
+      const next = await adapter.save({ ...current, hasBom: plan.hasBom }, plan.source)
+      let body = 'ファイルを書き換えました。戻す前の内容も履歴に残っています。'
+      try {
+        await history.recordRestore({
+          before: current,
+          after: next,
+          restoredFrom: plan.version.oid,
+          ...(onDisk ? { onDisk } : {}),
+        })
+      } catch (error: unknown) {
+        console.error('Mend: could not record the restore in the history', error)
+        body = 'ファイルを書き換えました。履歴には残せませんでした。'
+      }
+      onRestored(next, {
+        title: `${formatVersionDate(plan.version.time, Date.now())} の版に戻しました`,
+        body,
+      })
+    })
+
+  const removeHistory = (): void => {
+    setModal(null)
+    const handle = fileRef.current.handle
+    if (!handle) return
+    history.removeHistory(handle).then(
+      () => {
+        setSelectedVersion(null)
+        setHistoryToken((n) => n + 1)
+      },
+      (error: unknown) => {
+        console.error('Mend: could not remove the history', error)
+        setModal({ kind: 'message', message: errorMessage(error, '履歴を消せませんでした') })
+      },
+    )
+  }
+
   // --- Preview (V-02): the current patched source, never written anywhere ---
   const showMode = (next: Mode): void => {
     setMode(next)
@@ -383,7 +510,7 @@ export function EditorScreen({
         )}
         <div className="topbar-spacer" />
         <div className="segmented" role="tablist" aria-label="表示の切り替え">
-          {(['edit', 'preview'] as const).map((m) => (
+          {(['edit', 'preview', 'history'] as const).map((m) => (
             <button
               key={m}
               type="button"
@@ -392,7 +519,7 @@ export function EditorScreen({
               className={mode === m ? 'segmented-active' : ''}
               onClick={() => showMode(m)}
             >
-              {m === 'edit' ? '編集' : 'プレビュー'}
+              {MODE_LABELS[m]}
             </button>
           ))}
         </div>
@@ -413,6 +540,7 @@ export function EditorScreen({
           aria-label="属性パネル"
           title="属性パネル"
           aria-pressed={panelOpen}
+          disabled={mode === 'history'}
           onClick={() => setPanelOpen((open) => !open)}
         >
           <TagIcon />
@@ -465,7 +593,7 @@ export function EditorScreen({
         </button>
       </header>
 
-      <div className={`workspace${panelOpen ? ' workspace-with-panel' : ''}`}>
+      <div className={`workspace${panelOpen || mode === 'history' ? ' workspace-with-panel' : ''}`}>
         <ChangeList
           changes={changes}
           activeId={activeChange}
@@ -517,8 +645,29 @@ export function EditorScreen({
             )}
             <div className="preview-frame" ref={previewHost} />
           </div>
+          <div className="view" hidden={mode !== 'history'}>
+            <VersionView
+              history={history}
+              handle={file.handle}
+              state={versionsState}
+              selected={selectedVersion}
+              currentSource={file.source}
+              active={mode === 'history'}
+            />
+          </div>
         </main>
-        {panelOpen && (
+        {mode === 'history' && (
+          <VersionList
+            state={versionsState}
+            selected={selectedVersion}
+            onSelect={setSelectedVersion}
+            restoreBlocked={restoreBlocked}
+            onRestore={prepareRestore}
+            onRemove={(count) => setModal({ kind: 'remove-history', count })}
+            now={Date.now()}
+          />
+        )}
+        {mode !== 'history' && panelOpen && (
           <AttributePanel
             // Errors and unfinished input belong to the element they were made on.
             key={state ? `${state.selection.path.join('>')}#${state.selection.level}` : ''}
@@ -543,7 +692,9 @@ export function EditorScreen({
             ? '読み取り専用'
             : mode === 'edit'
               ? '編集モード：スクリプト無効'
-              : 'プレビュー：スクリプト有効'}
+              : mode === 'preview'
+                ? 'プレビュー：スクリプト有効'
+                : '履歴：保存した版を表示中'}
         </span>
         <span>{encodingLabel(file.hasBom, file.source)}</span>
         {unmappable > 0 && <span>編集できないテキスト {unmappable}箇所</span>}
@@ -606,6 +757,50 @@ export function EditorScreen({
         >
           <p>
             {`${file.name} は、開いた後に別のアプリで変更されました。このまま上書きすると、その変更は失われます。`}
+          </p>
+        </Dialog>
+      )}
+      {modal?.kind === 'restore' && (
+        <Dialog
+          icon={<RefreshIcon />}
+          title="この版に戻しますか？"
+          onClose={() => setModal(null)}
+          actions={[
+            { label: 'キャンセル', onClick: () => setModal(null) },
+            {
+              label: 'この版に戻す',
+              kind: 'primary',
+              onClick: () => {
+                const plan = modal.plan
+                setModal(null)
+                void restore(plan)
+              },
+            },
+          ]}
+        >
+          <p>
+            {`${file.name} を ${formatVersionDate(modal.plan.version.time, Date.now())} の版の内容で書き換えます。今の内容は履歴に残るので、あとでまた戻せます。`}
+          </p>
+          {modal.plan.outside && (
+            <p>
+              このファイルは、開いた後に別のアプリで変更されています。その内容も履歴に残してから書き換えます。
+            </p>
+          )}
+        </Dialog>
+      )}
+      {modal?.kind === 'remove-history' && (
+        <Dialog
+          icon={<WarningIcon />}
+          tone="warning"
+          title="このファイルの履歴を消しますか？"
+          onClose={() => setModal(null)}
+          actions={[
+            { label: 'キャンセル', onClick: () => setModal(null) },
+            { label: '履歴を消す', kind: 'danger', onClick: removeHistory },
+          ]}
+        >
+          <p>
+            {`${file.name} の履歴（${modal.count}版）を消します。元に戻せません。ファイル自体は消えません。`}
           </p>
         </Dialog>
       )}

@@ -116,6 +116,30 @@ describe('history', () => {
     expect(text(await history.read('e', restored.oid))).toBe('v1')
   })
 
+  test('a restore through recordSave keeps an outside change first', async () => {
+    await history.recordSave('r', {
+      name: 'r.html',
+      before: bytes('v1'),
+      after: bytes('v2'),
+      changes: 1,
+    })
+    const [, first] = await history.list('r')
+    const restored = await history.recordSave('r', {
+      kind: 'restore',
+      name: 'r.html',
+      before: bytes('outside'),
+      after: bytes('v1'),
+      restoredFrom: first?.oid ?? '',
+    })
+    expect(restored).toMatchObject({ kind: 'restore', restoredFrom: first?.oid, changes: null })
+    expect((await history.list('r')).map((v) => v.kind)).toEqual([
+      'restore',
+      'external',
+      'save',
+      'opened',
+    ])
+  })
+
   test('histories are separate, and one can be removed', async () => {
     await history.record('f', { kind: 'opened', name: 'f.html', bytes: bytes('f') })
     await history.record('g', { kind: 'opened', name: 'g.html', bytes: bytes('g') })

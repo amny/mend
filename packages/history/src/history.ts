@@ -28,20 +28,24 @@ export interface RecordInput {
   readonly restoredFrom?: string
 }
 
-export interface SaveInput {
+interface WriteInput {
   readonly name: string
-  /** Bytes the file had before this save (as opened, or as last written by Mend). */
+  /** Bytes the file had before this write (as opened, or as last written by Mend). */
   readonly before: Uint8Array
-  /** Bytes written by this save. */
+  /** Bytes written. */
   readonly after: Uint8Array
-  readonly changes: number
 }
+
+/** A save by the editor, or a restore of an earlier version (written back to the file as is). */
+export type SaveInput =
+  | (WriteInput & { readonly kind?: 'save'; readonly changes: number })
+  | (WriteInput & { readonly kind: 'restore'; readonly restoredFrom: string })
 
 export interface History {
   /** Commits `bytes` unless they equal the latest version; returns the latest version either way. */
   readonly record: (id: string, input: RecordInput) => Promise<Version>
   /**
-   * Records one save: first the bytes before it when they are not the latest version
+   * Records one save or restore: first the bytes before it when they are not the latest version
    * ('opened' for a new history, 'external' when the file changed outside Mend), then the save.
    */
   readonly recordSave: (id: string, input: SaveInput) => Promise<Version>
@@ -236,12 +240,17 @@ export function createHistory({ fs, root, now = Date.now }: HistoryOptions): His
         } else if ((await blobOf(gitdir, latest)) !== before) {
           await commitLocked(id, { kind: 'external', name: input.name, bytes: input.before })
         }
-        return commitLocked(id, {
-          kind: 'save',
-          name: input.name,
-          bytes: input.after,
-          changes: input.changes,
-        })
+        return commitLocked(
+          id,
+          input.kind === 'restore'
+            ? {
+                kind: 'restore',
+                name: input.name,
+                bytes: input.after,
+                restoredFrom: input.restoredFrom,
+              }
+            : { kind: 'save', name: input.name, bytes: input.after, changes: input.changes },
+        )
       }),
     list: (id) =>
       wrap('list', id, async () => {

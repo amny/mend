@@ -7,7 +7,7 @@ import { createHistory } from '@mend/history'
 import { IDBFactory } from 'fake-indexeddb'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import type { OpenedFile } from '../src/lib/fileAdapter'
-import { createFileHistory } from '../src/lib/fileHistory'
+import { createFileHistory, decodeVersion } from '../src/lib/fileHistory'
 import { createHistoryIds, createMemoryHistoryIds } from '../src/lib/historyIds'
 
 /** A structured-cloneable stand-in for a file handle. */
@@ -151,6 +151,31 @@ describe('createFileHistory', () => {
     expect(text(await history.read('id1', versions[1]?.oid ?? ''))).toBe('outside')
   })
 
+  it('lists, reads, restores and removes by handle', async () => {
+    const { history } = setup()
+    await history.recordSave({
+      before: file('a.html', 'v1'),
+      after: file('a.html', 'v2'),
+      changes: 1,
+      asNew: false,
+    })
+    const [, first] = await history.versions(handle('a.html'))
+    expect(text(await history.readVersion(handle('a.html'), first?.oid ?? ''))).toBe('v1')
+    await history.recordRestore({
+      before: file('a.html', 'v2'),
+      after: file('a.html', 'v1'),
+      restoredFrom: first?.oid ?? '',
+    })
+    expect((await history.versions(handle('a.html'))).map((v) => v.kind)).toEqual([
+      'restore',
+      'save',
+      'opened',
+    ])
+    await history.removeHistory(handle('a.html'))
+    expect(await history.versions(handle('a.html'))).toEqual([])
+    expect(await history.versions(handle('never-saved.html'))).toEqual([])
+  })
+
   it('refuses a saved file without a handle', async () => {
     const { history } = setup()
     await expect(
@@ -176,5 +201,20 @@ describe('createFileHistory', () => {
     await expect(history.list('x')).rejects.toThrow(/could not load the history code/)
     await expect(history.list('x')).rejects.toThrow(/could not load the history code/)
     expect(attempts).toBe(2)
+  })
+})
+
+describe('decodeVersion', () => {
+  it('accepts bytes that are written back unchanged, BOM included', () => {
+    const bom = Uint8Array.of(0xef, 0xbb, 0xbf, 0x61)
+    expect(decodeVersion(bom)).toEqual({ source: 'a', hasBom: true })
+    expect(decodeVersion(new TextEncoder().encode('<p>x</p>\r\n'))).toEqual({
+      source: '<p>x</p>\r\n',
+      hasBom: false,
+    })
+  })
+
+  it('refuses bytes that are not UTF-8', () => {
+    expect(decodeVersion(Uint8Array.of(0x61, 0xff))).toBeNull()
   })
 })
