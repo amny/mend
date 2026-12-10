@@ -115,6 +115,16 @@ export interface UnblockEntry<N, B> {
   readonly time: number
 }
 
+/** An attribute of an element was set (`after` a string) or removed (`after` null) (Phase 4). */
+export interface AttrEntry<B> {
+  readonly kind: 'attr'
+  readonly element: B
+  readonly name: string
+  readonly before: string | null
+  readonly after: string | null
+  readonly time: number
+}
+
 /** Several changes undone and redone as one step (e.g. reverting a text that has line breaks). Applied in order. */
 export interface GroupEntry<N, B> {
   readonly kind: 'group'
@@ -130,6 +140,7 @@ export const isTextEntry = <N, B>(e: HistoryEntry<N, B>): e is TextEntry<N> =>
   e.kind !== 'unwrap' &&
   e.kind !== 'block' &&
   e.kind !== 'unblock' &&
+  e.kind !== 'attr' &&
   e.kind !== 'group'
 
 export interface History<N, B = never> {
@@ -206,6 +217,7 @@ export type Part<N, B> =
   | UnwrapEntry<B>
   | BlockEntry<N, B>
   | UnblockEntry<N, B>
+  | AttrEntry<B>
 
 /** Rewrites every entry part; undefined from `fn` drops the entry (a group is dropped as a whole). */
 function mapEntries<N, B, M, C>(
@@ -306,7 +318,7 @@ export function mapNodes<N, B, M, C>(
       if (node === undefined) missing = true
       return node === undefined ? undefined : { ...part, node }
     }
-    if (part.kind === 'unwrap') {
+    if (part.kind === 'unwrap' || part.kind === 'attr') {
       const element = br(part.element)
       if (element === undefined) missing = true
       return element === undefined ? undefined : { ...part, element }

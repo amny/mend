@@ -2,13 +2,17 @@
 // All side effects on the iframe live here; the decisions are made by the pure modules it imports.
 import {
   blockOptions,
+  checkAttributeChange,
   contentTexts,
+  hasEditableAttributes,
   INLINE_TAGS,
   instanceKey,
+  isEditableAttributeName,
   isRemovableElement,
   lineBreakBefore,
   normalizeEditedValue,
   prepareSave as coreSave,
+  type AttributeEdit,
   type BlockOp,
   type BlockOptions,
   type DocElement,
@@ -34,6 +38,7 @@ import {
   record as recordEntry,
   redo as redoStep,
   undo as undoStep,
+  type AttrEntry,
   type BlockEntry,
   type BreakEntry,
   type EntryKind,
@@ -69,15 +74,25 @@ export type ReadOnlyReason =
   | { readonly code: 'navigated'; readonly detail: string }
 
 export interface ChangeEntry {
-  /** Unique key of the change: "text:<record id>", "remove:<start tag offset>" or "block:<number>". */
+  /**
+   * Unique key of the change: "text:<record id>", "remove:<start tag offset>", "block:<number>" or
+   * "attr:<start tag offset>[:<copies>]:<name>".
+   */
   readonly id: string
   /**
    * 'text': a text node changed (also with new <br>s and elements); 'remove': an element of the source lost its tags;
-   * 'block': a block was duplicated, deleted or moved (Phase 3, `action`).
+   * 'block': a block was duplicated, deleted or moved (Phase 3, `action`); 'attr': an attribute of an element was
+   * changed, added or removed (Phase 4, `attribute`).
    */
-  readonly kind: 'text' | 'remove' | 'block'
+  readonly kind: 'text' | 'remove' | 'block' | 'attr'
   /** For 'block': the operation. */
   readonly action?: BlockAction
+  /** For 'attr': the attribute and its values in the source and now (null: the attribute is not there). */
+  readonly attribute?: {
+    readonly name: string
+    readonly before: string | null
+    readonly after: string | null
+  }
   /**
    * The changed text node; for 'remove', the first text node inside the element; for 'block', the first text node
    * inside the copy or the moved block (-1 when there is none, and for deletions).
@@ -111,15 +126,24 @@ export interface EditorState {
   /** Where the caret is: the element (e.g. "p.lead") and the record label, or null outside editable text. */
   readonly caret: { readonly element: string; readonly label: string } | null
   readonly formatting: FormattingState
+  readonly selection: SelectionState
   readonly block: BlockState
+  readonly attributes: AttributeState
 }
 
-/** Block operations at the selection (Phase 3). */
-export interface BlockState {
-  /** The blocks around the selection, innermost first, e.g. ["li", "ul", "div.card"]. */
+/** The elements around the selection (Phase 4: every element, not only blocks). */
+export interface SelectionState {
+  /** Innermost first, up to <body>, e.g. ["a", "li", "ul", "div.card", "body"]. */
   readonly path: readonly string[]
-  /** Index into path of the block the operations act on (setBlockLevel); -1 when there is none. */
+  /**
+   * Index into path of the chosen element (setSelectionLevel), which block operations and attribute edits act on;
+   * -1 when there is none. It starts at the innermost block (or the innermost element when there is no block).
+   */
   readonly level: number
+}
+
+/** Block operations on the chosen element (Phase 3); all false when it is not a block. */
+export interface BlockState {
   readonly canDuplicate: boolean
   readonly canDelete: boolean
   readonly canMoveUp: boolean
@@ -127,6 +151,25 @@ export interface BlockState {
 }
 
 export type BlockAction = 'duplicate' | 'delete' | 'moveUp' | 'moveDown'
+
+/** The attributes of the chosen element (Phase 4). */
+export interface AttributeState {
+  /** The chosen element (e.g. "img"), or null when there is none. */
+  readonly element: string | null
+  /** Its attributes in the order of the DOM; `editable` is false for event handlers and srcdoc. */
+  readonly items: readonly {
+    readonly name: string
+    readonly value: string
+    readonly editable: boolean
+  }[]
+  /** Whether setAttribute can change its attributes. */
+  readonly canEdit: boolean
+  /**
+   * Why it cannot: 'new-element' (added in this editor, not in the file yet), 'not-editable' (no start tag in the
+   * file, or inside SVG, MathML or a template).
+   */
+  readonly reason: 'new-element' | 'not-editable' | null
+}
 
 /** Inline formatting at the selection (Phase 2). */
 export interface FormattingState {
@@ -167,6 +210,8 @@ export interface PreparedSave {
   readonly removed: ReadonlySet<string>
   /** The block operations this save writes. */
   readonly ops: readonly BlockOp[]
+  /** The attribute changes this save writes (Phase 4). */
+  readonly attributes: readonly AttributeEdit[]
 }
 
 export interface MendEditor {
@@ -188,8 +233,14 @@ export interface MendEditor {
    * done (e.g. the selection spans several nodes, or the element cannot be removed).
    */
   readonly toggleFormat: (tag: InlineTag, href?: string) => boolean
-  /** Phase 3: chooses the block the operations act on (an index into EditorState.block.path). */
-  readonly setBlockLevel: (level: number) => void
+  /** Chooses the element block operations and attribute edits act on (an index into EditorState.selection.path). */
+  readonly setSelectionLevel: (level: number) => void
+  /**
+   * Phase 4: sets (or, with null, removes) an attribute of the chosen element; recorded as one undo step. Returns
+   * false when nothing was done (the attribute or value is refused, e.g. an event handler or a javascript: URL, or
+   * the value is the same).
+   */
+  readonly setAttribute: (name: string, value: string | null) => boolean
   /**
    * Phase 3: duplicates, deletes or moves the chosen block (recorded in the undo history). Returns false when nothing
    * was done (no block, or core refuses the operation).
@@ -286,11 +337,16 @@ const SUMMARY_LENGTH = 30
 
 const NO_FORMATTING: FormattingState = { canWrap: false, active: {} }
 
-const sameBlock = (a: BlockState, b: BlockState | undefined): boolean =>
+const NO_ATTRIBUTES: AttributeState = { element: null, items: [], canEdit: false, reason: null }
+
+const sameSelection = (a: SelectionState, b: SelectionState | undefined): boolean =>
   b !== undefined &&
   a.level === b.level &&
   a.path.length === b.path.length &&
-  a.path.every((p, i) => p === b.path[i]) &&
+  a.path.every((p, i) => p === b.path[i])
+
+const sameBlock = (a: BlockState, b: BlockState | undefined): boolean =>
+  b !== undefined &&
   a.canDuplicate === b.canDuplicate &&
   a.canDelete === b.canDelete &&
   a.canMoveUp === b.canMoveUp &&
@@ -396,8 +452,8 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
   >()
   let nextBlockSeq = 1
   /** The chosen block: an index into the blocks around the selection, reset when the innermost one changes. */
-  let blockLevel = 0
-  let blockInnermost: Element | undefined
+  let selectionLevel = 0
+  let selectionInnermost: Element | undefined
   /** The block the frame is drawn around (the chosen block at the last emit). */
   let framedBlock: Element | undefined
   /** While a save is being written (setBlockLocked): block operations would change what the save wrote. */
@@ -416,6 +472,8 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
   let readOnly: ReadOnlyReason | null = null
   /** Record ids whose node may differ from the record value. */
   let touched = new Set<number>()
+  /** Elements whose attributes were changed (Phase 4), with the names; compared with the source when needed. */
+  let attrTouched = new Map<Element, ReadonlySet<string>>()
   let composing = false
   let compositionBuffer: MutationRecord[] = []
   let pendingKind: EntryKind = 'typing'
@@ -952,6 +1010,8 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
     if (newBreaks.has(orig as Element)) newBreaks.add(copy as Element)
     if (newInlines.has(orig as Element)) newInlines.add(copy as Element)
     if (isText(orig) && placeholders.has(orig)) placeholders.add(copy as Text)
+    const names = attrTouched.get(orig as Element)
+    if (names) attrTouched = new Map([...attrTouched, [copy as Element, names]])
     orig.childNodes.forEach((c, i) => {
       const k = copy.childNodes[i]
       if (k) registerCopy(c, k)
@@ -1282,43 +1342,79 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
     readonly options: BlockOptions
   }
 
-  /** The blocks around the selection, innermost first. */
-  const blocksAround = (): BlockTarget[] => {
+  interface SelectionTarget {
+    readonly element: Element
+    /** The element of the source (undefined for new <br>s and inline elements). */
+    readonly target: DocElement | undefined
+    /** Undefined when it is not a block. */
+    readonly options: BlockOptions | undefined
+  }
+
+  /** Where the chosen element is looked for: an element selected as a whole (an image), or the focus. */
+  const selectionStart = (): Element | null => {
+    const sel = selection()
+    const focus = sel?.focusNode
+    if (!sel || !focus) return null
+    if (sel.rangeCount > 0) {
+      const r = sel.getRangeAt(0)
+      const only =
+        r.startContainer === r.endContainer && r.endOffset === r.startOffset + 1
+          ? r.startContainer.childNodes[r.startOffset]
+          : undefined
+      if (only?.nodeType === Node.ELEMENT_NODE) return only as Element
+    }
+    return focus.nodeType === Node.ELEMENT_NODE ? (focus as Element) : focus.parentElement
+  }
+
+  /** The elements around the selection, innermost first, up to <body>. */
+  const elementsAround = (): SelectionTarget[] => {
     if (readOnly !== null || composing) return []
-    const focus = selection()?.focusNode
-    const start = !focus
-      ? null
-      : focus.nodeType === Node.ELEMENT_NODE
-        ? (focus as Element)
-        : focus.parentElement
-    const out: BlockTarget[] = []
-    for (let el = start; el; el = el.parentElement) {
-      const d = map.elementOf.get(el)
+    const out: SelectionTarget[] = []
+    for (let el = selectionStart(); el && el !== doc.documentElement; el = el.parentElement) {
+      const d = newInlines.has(el) || newBreaks.has(el) ? undefined : map.elementOf.get(el)
       const options = d?.startTag ? blockOptions(mend, d.startTag.start) : undefined
-      if (d && options) out.push({ element: el, target: d, options })
+      out.push({ element: el, target: d, options })
     }
     return out
   }
 
-  /** The block the operations act on (EditorState.block.level), if any. */
-  const chosenBlock = (
-    around: readonly BlockTarget[] = blocksAround(),
-  ): BlockTarget | undefined => {
+  /** The chosen element (EditorState.selection.level), if any. */
+  const chosenElement = (
+    around: readonly SelectionTarget[] = elementsAround(),
+  ): SelectionTarget | undefined => {
     const innermost = around[0]?.element
-    if (innermost !== blockInnermost) {
-      blockInnermost = innermost
-      blockLevel = 0
+    if (innermost !== selectionInnermost) {
+      selectionInnermost = innermost
+      selectionLevel = Math.max(
+        0,
+        around.findIndex((t) => t.options !== undefined),
+      )
     }
-    return around[Math.min(blockLevel, around.length - 1)]
+    return around[Math.min(selectionLevel, around.length - 1)]
   }
 
-  const blockInfo = (): BlockState => {
-    const around = blocksAround()
+  /** The chosen element when block operations can act on it. */
+  const chosenBlock = (
+    around: readonly SelectionTarget[] = elementsAround(),
+  ): BlockTarget | undefined => {
+    const chosen = chosenElement(around)
+    return chosen?.target && chosen.options
+      ? { element: chosen.element, target: chosen.target, options: chosen.options }
+      : undefined
+  }
+
+  const selectionInfo = (around: readonly SelectionTarget[]): SelectionState => {
+    const chosen = chosenElement(around)
+    return {
+      path: around.map((t) => elementLabel(t.element)),
+      level: chosen ? around.indexOf(chosen) : -1,
+    }
+  }
+
+  const blockInfo = (around: readonly SelectionTarget[] = elementsAround()): BlockState => {
     const chosen = chosenBlock(around)
     const can = (allowed: boolean | undefined): boolean => !blockLocked && (allowed ?? false)
     return {
-      path: around.map((b) => elementLabel(b.element)),
-      level: chosen ? around.indexOf(chosen) : -1,
       canDuplicate: can(chosen?.options.duplicate),
       canDelete: can(chosen?.options.delete),
       canMoveUp: can(chosen?.options.moveUp),
@@ -1326,11 +1422,146 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
     }
   }
 
-  /** Draws the frame around the chosen block (or hides it). */
+  // --- Attributes (Phase 4) ---
+  /** Whether the attributes of an element of the DOM (the element `d` of the source) can be edited. */
+  const attributesEditable = (el: Element, d: DocElement): boolean => {
+    const ancestors: DocElement[] = []
+    for (let p = el.parentElement; p; p = p.parentElement) {
+      const pd = map.elementOf.get(p)
+      if (!pd) return false
+      ancestors.unshift(pd)
+    }
+    return hasEditableAttributes(d, ancestors)
+  }
+
+  const attributesInfo = (around: readonly SelectionTarget[]): AttributeState => {
+    const chosen = chosenElement(around)
+    if (!chosen) return NO_ATTRIBUTES
+    const el = chosen.element
+    const reason = !chosen.target
+      ? 'new-element'
+      : !attributesEditable(el, chosen.target)
+        ? 'not-editable'
+        : null
+    return {
+      element: elementLabel(el),
+      items: Array.from(el.attributes, (a) => ({
+        name: a.name,
+        value: a.value,
+        editable: reason === null && isEditableAttributeName(a.name),
+      })),
+      canEdit: reason === null,
+      reason,
+    }
+  }
+
+  const markAttr = (el: Element, name: string): void => {
+    attrTouched = new Map([...attrTouched, [el, new Set([...(attrTouched.get(el) ?? []), name])]])
+  }
+
+  /** Change id of an attribute: "attr:<offset>[:<copies>]:<name>". */
+  const attrChangeId = (ref: ElementRef, name: string): string =>
+    `attr:${ref.offset}${ref.copies?.length ? `:${ref.copies.join('.')}` : ''}:${name}`
+
+  interface AttrChange {
+    readonly id: string
+    readonly element: Element
+    readonly target: DocElement
+    readonly ref: ElementRef
+    readonly name: string
+    /** In the source (of the view). */
+    readonly before: string | null
+    /** In the DOM. */
+    readonly after: string | null
+  }
+
+  /**
+   * The attributes whose value in the DOM differs from the source, in elements shown in the DOM (an element out of the
+   * DOM, e.g. in a deleted block, keeps its changes for when it comes back but they are not saved).
+   */
+  const attributeChanges = (): AttrChange[] => {
+    const out: AttrChange[] = []
+    const still = new Map<Element, ReadonlySet<string>>()
+    for (const [el, names] of attrTouched) {
+      if (!el.isConnected) {
+        still.set(el, names)
+        continue
+      }
+      const d = map.elementOf.get(el)
+      const ref = d ? view.refOf(d) : undefined
+      if (!d || !ref) continue
+      const keep = new Set<string>()
+      for (const name of names) {
+        const before =
+          d.attrs.find((a) => a.name === name && a.namespace === undefined)?.value ?? null
+        const after = el.getAttribute(name)
+        if (before === after) continue
+        keep.add(name)
+        out.push({ id: attrChangeId(ref, name), element: el, target: d, ref, name, before, after })
+      }
+      if (keep.size > 0) still.set(el, keep)
+    }
+    attrTouched = still
+    return out
+  }
+
+  const applyAttr = (e: AttrEntry<Element>, forward: boolean): void => {
+    const value = forward ? e.after : e.before
+    if (value === null) e.element.removeAttribute(e.name)
+    else e.element.setAttribute(e.name, value)
+    discardOwnRecords()
+    markAttr(e.element, e.name)
+  }
+
+  /** Makes `el` the chosen element: puts the caret in its first text, or selects it (an image). */
+  const selectElement = (el: Element, block: ScrollLogicalPosition = 'nearest'): void => {
+    if (!el.isConnected) return
+    el.scrollIntoView({ block, inline: 'nearest' })
+    if (chosenElement()?.element === el) return
+    const t = firstEditableText(el)
+    if (t) setCaret(t, 0)
+    else {
+      const range = doc.createRange()
+      range.selectNode(el)
+      selection()?.removeAllRanges()
+      selection()?.addRange(range)
+    }
+    const around = elementsAround()
+    selectionInnermost = around[0]?.element
+    selectionLevel = Math.max(
+      0,
+      around.findIndex((t) => t.element === el),
+    )
+  }
+
+  const setAttribute = (rawName: string, value: string | null): boolean => {
+    if (readOnly !== null || composing) return false
+    flush()
+    const chosen = chosenElement()
+    if (!chosen?.target || !attributesEditable(chosen.element, chosen.target)) return false
+    const name = rawName.trim().toLowerCase()
+    if (checkAttributeChange({ name, value }) !== undefined) return false
+    const before = chosen.element.getAttribute(name)
+    if (before === value) return false
+    const entry: AttrEntry<Element> = {
+      kind: 'attr',
+      element: chosen.element,
+      name,
+      before,
+      after: value,
+      time: Date.now(),
+    }
+    applyAttr(entry, true)
+    commit(entry)
+    return true
+  }
+
+  /** Draws the frame around the chosen element (or hides it; not around <body>). */
   const updateBlockFrame = (): void => {
-    const el =
-      readOnly === null && frame.contentDocument === doc ? chosenBlock()?.element : undefined
-    framedBlock = el
+    const chosen =
+      readOnly === null && frame.contentDocument === doc ? chosenElement()?.element : undefined
+    const el = chosen === doc.body ? undefined : chosen
+    framedBlock = chosen
     if (el?.isConnected) blockFrame.show(el.getBoundingClientRect(), elementLabel(el))
     else blockFrame.hide()
   }
@@ -1384,7 +1615,7 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
       if (kept && kept[0].isConnected && kept[2].isConnected) sel?.setBaseAndExtent(...kept)
       element.scrollIntoView({ block: 'nearest', inline: 'nearest' })
     }
-    blockInnermost = undefined
+    selectionInnermost = undefined
     commit(entry)
     return true
   }
@@ -1405,7 +1636,10 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
       return
     }
     if (isTextEntry(e)) applyText(e, forward)
-    else if (e.kind === 'wrap') applyWrap(e, forward === e.inserted)
+    else if (e.kind === 'attr') {
+      applyAttr(e, forward)
+      selectElement(e.element)
+    } else if (e.kind === 'wrap') applyWrap(e, forward === e.inserted)
     else if (e.kind === 'unwrap') applyUnwrap(e, forward === e.removed)
     else if (e.kind === 'block') {
       if (!applyBlock(e, forward)) {
@@ -1772,8 +2006,9 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
     if (
       editable !== caretNode ||
       !sameFormatting(formattingInfo(), state.formatting) ||
+      !sameSelection(selectionInfo(elementsAround()), state.selection) ||
       !sameBlock(blockInfo(), state.block) ||
-      chosenBlock()?.element !== framedBlock
+      chosenElement()?.element !== framedBlock
     ) {
       caretNode = editable
       emit(false)
@@ -1784,6 +2019,8 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
 
   // --- Hover frame (V-03) ---
   const hoverTarget = (x: number, y: number): Element | undefined => {
+    const hit = doc.elementFromPoint(x, y)
+    if (hit?.localName === 'img') return hit
     const pos = doc.caretPositionFromPoint(x, y)
     const node = pos?.offsetNode
     if (!isEditableText(node) || node.data === '') return undefined
@@ -1798,6 +2035,17 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
     const cls = el.classList[0]
     return cls ? `${el.localName}.${cls}` : el.localName
   }
+  /** An image is chosen by clicking it (Phase 4): it is selected as a whole, and not dragged. */
+  const onMouseDown = (e: MouseEvent): void => {
+    const target = e.target
+    if (readOnly !== null || composing || !(target instanceof win.Element)) return
+    if (target.localName !== 'img' || e.button !== 0) return
+    e.preventDefault()
+    win.focus()
+    selectElement(target)
+    emit(false)
+  }
+
   const onMouseMove = (e: MouseEvent): void => {
     const el = hoverTarget(e.clientX, e.clientY)
     if (el) overlay.show(el.getBoundingClientRect(), elementLabel(el))
@@ -1869,6 +2117,8 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
     // While the document is being loaded again, the old one is no longer displayed.
     if (frame.contentDocument !== doc) return
     const ranges = changes.flatMap((c) => {
+      // Attribute changes have no text to mark (the change list shows them).
+      if (c.kind === 'attr') return []
       if (c.kind === 'block') {
         const found = blockOpOf(c.id)
         const el = found ? blockElementOf(found.op) : undefined
@@ -2044,10 +2294,23 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
         },
       ]
     })
+    const attrs = attributeChanges().map((c): ChangeEntry => {
+      positions.set(c.id, c.target.startTag?.start ?? 0)
+      const recordId = firstRecord(c.target.children)
+      return {
+        id: c.id,
+        kind: 'attr',
+        attribute: { name: c.name, before: c.before, after: c.after },
+        recordId,
+        label: mend.records[recordId]?.label ?? elementLabel(c.element),
+        before: c.before ?? '',
+        after: c.after ?? '',
+      }
+    })
     // Document order: by position in what the view shows (stable: a copy after the change it was made from).
     const position = (c: ChangeEntry): number =>
       positions.get(c.id) ?? mend.records[c.recordId]?.start ?? 0
-    return [...changes, ...removals, ...blocks].sort((a, b) => position(a) - position(b))
+    return [...changes, ...removals, ...blocks, ...attrs].sort((a, b) => position(a) - position(b))
   }
 
   const formattingInfo = (): FormattingState => {
@@ -2081,6 +2344,7 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
   function emit(research = true): void {
     if (research) runSearch()
     const changes = computeChanges()
+    const around = elementsAround()
     state = {
       readOnly,
       changes,
@@ -2089,7 +2353,9 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
       search: { query: searchQuery, count: searchRanges.length, current: searchCurrent },
       caret: caretInfo(),
       formatting: formattingInfo(),
-      block: blockInfo(),
+      selection: selectionInfo(around),
+      block: blockInfo(around),
+      attributes: attributesInfo(around),
     }
     updateHighlights(changes)
     updateBlockFrame()
@@ -2120,6 +2386,7 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
     on('dragstart', preventDefault)
     on('dragover', preventDefault)
     on('drop', preventDefault)
+    on('mousedown', onMouseDown)
     on('mousemove', onMouseMove, false)
     on('mouseleave', () => overlay.hide(), false)
     targetWin.addEventListener('scroll', overlay.hide)
@@ -2298,6 +2565,19 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
       loaded.replaceWith(...Array.from(loaded.childNodes))
       removedElements.set(key, { ref, element: loaded })
     }
+    // Changed attributes are set again on the loaded elements (those out of the DOM stay as they are).
+    attrTouched = new Map(
+      [...attrTouched].map(([el, names]): [Element, ReadonlySet<string>] => {
+        const loaded = sourceMap.get(el)
+        if (!loaded) return [el, names]
+        names.forEach((name) => {
+          const value = el.getAttribute(name)
+          if (value === null) loaded.removeAttribute(name)
+          else loaded.setAttribute(name, value)
+        })
+        return [loaded, names]
+      }),
+    )
     const next = mapNodes(doc, mend, false, newKind, isRemoved)
     if (!next.ok) {
       attachDocument()
@@ -2354,11 +2634,12 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
     undo,
     redo,
     toggleFormat,
-    setBlockLevel: (level) => {
-      chosenBlock()
-      blockLevel = Math.max(0, level)
+    setSelectionLevel: (level) => {
+      chosenElement()
+      selectionLevel = Math.max(0, level)
       emit(false)
     },
+    setAttribute,
     blockAction,
     setBlockLocked: (locked) => {
       if (blockLocked === locked) return
@@ -2377,6 +2658,22 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
         if (ok && entry?.kind === 'unblock') caretInto(entry.entry.element)
         emit()
         return ok
+      }
+      if (changeId.startsWith('attr:')) {
+        flush()
+        const found = attributeChanges().find((c) => c.id === changeId)
+        if (!found) return false
+        const entry: AttrEntry<Element> = {
+          kind: 'attr',
+          element: found.element,
+          name: found.name,
+          before: found.after,
+          after: found.before,
+          time: Date.now(),
+        }
+        applyEntry(entry, true)
+        commit(entry)
+        return true
       }
       const target = removedTarget(changeId)
       const element = target ? removedElements.get(refKey(target))?.element : undefined
@@ -2461,6 +2758,15 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
       return true
     },
     revealChange: (changeId) => {
+      const attr = changeId.startsWith('attr:')
+        ? attributeChanges().find((c) => c.id === changeId)
+        : undefined
+      if (attr) {
+        win.focus()
+        selectElement(attr.element, 'center')
+        emit(false)
+        return
+      }
       const block = blockOpOf(changeId)
       if (block) {
         const el = blockElementOf(block.op)
@@ -2545,6 +2851,11 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
       }
       // Removed elements inside deleted blocks are not saved (they come back with the undo of the deletion).
       const live = [...removedElements].filter(([, r]) => view.elementOf(r.ref) !== undefined)
+      const attributes = attributeChanges().map((c): AttributeEdit => ({
+        element: c.ref,
+        name: c.name,
+        value: c.after,
+      }))
       return {
         result: coreSave(
           base,
@@ -2552,12 +2863,14 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
           saveOptions,
           live.map(([, r]) => r.ref),
           ops,
+          attributes,
         ),
         document: mend,
         values,
         structure: { elements, texts },
         removed: new Set(live.map(([key]) => key)),
         ops,
+        attributes,
       }
     },
     commitSave: (prepared) => {
@@ -2646,6 +2959,8 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
         if (isTextEntry(part)) return !savedTexts.has(part.node) && !inDeleted(part.node)
         // Unwrap entries are handled with the elements of the source below.
         if (part.kind === 'unwrap') return true
+        // Attribute changes inside deleted blocks went away with them.
+        if (part.kind === 'attr') return !inDeleted(part.element)
         if (part.kind === 'wrap') {
           return (
             ![part.left, part.inner, part.right].some((t) => savedTexts.has(t)) &&
@@ -2660,6 +2975,7 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
           !inDeleted(part.left)
         )
       })
+      attrTouched = new Map([...attrTouched].filter(([el]) => !inDeleted(el)))
       newBreaks = new Set([...newBreaks].filter((br) => !saved.has(br)))
       newInlines = new Set([...newInlines].filter((el) => !saved.has(el)))
       // 2c. Saved removals are part of the source too. Elements of the old tree are found again in the new one by the

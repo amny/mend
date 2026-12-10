@@ -60,8 +60,6 @@ type Modal =
 const ROOT_PATH = '(document)'
 
 const NO_BLOCK: BlockState = {
-  path: [],
-  level: -1,
   canDuplicate: false,
   canDelete: false,
   canMoveUp: false,
@@ -498,9 +496,9 @@ export function EditorScreen({
         <span className="statusbar-spacer" />
         {mode === 'edit' && state && readOnly === null && (
           <BlockPath
-            block={state.block}
+            selection={state.selection}
             onLevel={(level) => {
-              editorRef.current?.setBlockLevel(level)
+              editorRef.current?.setSelectionLevel(level)
               editorRef.current?.focus()
             }}
           />

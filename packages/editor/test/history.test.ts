@@ -183,7 +183,7 @@ describe('line break entries', () => {
       (part) =>
         (isTextEntry(part)
           ? part.node
-          : part.kind === 'unwrap' || part.kind === 'block'
+          : part.kind === 'unwrap' || part.kind === 'block' || part.kind === 'attr'
             ? part.element
             : part.kind === 'unblock'
               ? part.entry.element

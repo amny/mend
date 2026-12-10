@@ -27,7 +27,7 @@ async function saveFile(page: Page): Promise<{ bytes: Buffer; source: string }> 
 const button = (page: Page, name: string) =>
   page.getByRole('toolbar', { name: 'ブロック' }).getByRole('button', { name })
 
-const blockPath = (page: Page) => page.getByRole('navigation', { name: '操作するブロック' })
+const blockPath = (page: Page) => page.getByRole('navigation', { name: '選んでいる要素' })
 
 const CARD_A = [
   '<div class="card" id="card-a">',
@@ -42,7 +42,12 @@ test('AC-15: the block path chooses the block; the toolbar duplicates it without
 }) => {
   await openFixture(page, FIXTURE)
   await caret(page, '#card-a h3', 'カードA', 1)
-  await expect(blockPath(page).getByRole('button')).toHaveText(['div.grid', 'div.card', 'h3'])
+  await expect(blockPath(page).getByRole('button')).toHaveText([
+    'body',
+    'div.grid',
+    'div.card',
+    'h3',
+  ])
   await expect(blockPath(page).getByRole('button', { name: 'h3' })).toHaveAttribute(
     'aria-current',
     'true',

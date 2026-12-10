@@ -21,7 +21,7 @@ const act = (page: Page, action: BlockAction): Promise<boolean> =>
   page.evaluate((a) => window.mendTest.editor().blockAction(a), action)
 
 const level = (page: Page, n: number): Promise<void> =>
-  page.evaluate((l) => window.mendTest.editor().setBlockLevel(l), n)
+  page.evaluate((l) => window.mendTest.editor().setSelectionLevel(l), n)
 
 const CARD_A = [
   '<div class="card" id="card-a">',
@@ -37,14 +37,10 @@ test('duplicating a list item puts a copy after it; typing into the copy is save
   await open(page, FIXTURE)
   await caret(page, '#list li', '一つ目', 1)
   await expect
-    .poll(async () => (await state(page)).block)
+    .poll(async () => await state(page))
     .toMatchObject({
-      path: ['li'],
-      level: 0,
-      canDuplicate: true,
-      canDelete: true,
-      canMoveUp: false,
-      canMoveDown: true,
+      selection: { path: ['li', 'ul', 'body'], level: 0 },
+      block: { canDuplicate: true, canDelete: true, canMoveUp: false, canMoveDown: true },
     })
   expect(await act(page, 'duplicate')).toBe(true)
   expect(await frame(page).locator('#list li').count()).toBe(4)
@@ -75,8 +71,8 @@ test('delete, move, undo and redo; undoing everything saves the original bytes',
   expect(await innerHtml(page, '#list')).not.toContain('三つ目')
   await caret(page, '.card h3', 'カードB', 1)
   await level(page, 1)
-  expect((await state(page)).block).toMatchObject({
-    path: ['h3', 'div.card', 'div.grid'],
+  expect((await state(page)).selection).toMatchObject({
+    path: ['h3', 'div.card', 'div.grid', 'body'],
     level: 1,
   })
   expect(await act(page, 'moveUp')).toBe(true)
@@ -167,22 +163,23 @@ test('blocks without an end tag, in tables or with scripts are not offered', asy
   await open(page, FIXTURE)
   await caret(page, '#implied p', '終了タグのない', 1)
   await expect
-    .poll(async () => (await state(page)).block)
-    .toMatchObject({ path: ['div'], level: 0 })
+    .poll(async () => (await state(page)).selection)
+    .toMatchObject({ path: ['p', 'div', 'body'], level: 1 })
   await caret(page, '#table p', '表の中', 1)
   await expect
-    .poll(async () => (await state(page)).block)
-    .toMatchObject({ path: [], level: -1, canDelete: false })
+    .poll(async () => await state(page))
+    .toMatchObject({
+      selection: { path: ['p', 'td', 'tr', 'tbody', 'table', 'body'], level: 0 },
+      block: { canDelete: false },
+    })
   expect(await act(page, 'delete')).toBe(false)
   await caret(page, '#scripted p', 'スクリプト', 1)
   await level(page, 1)
   await expect
-    .poll(async () => (await state(page)).block)
+    .poll(async () => await state(page))
     .toMatchObject({
-      path: ['p', 'div'],
-      level: 1,
-      canDuplicate: false,
-      canDelete: true,
+      selection: { path: ['p', 'div', 'body'], level: 1 },
+      block: { canDuplicate: false, canDelete: true },
     })
   expect(await act(page, 'duplicate')).toBe(false)
   await caret(page, '#between p', '前の段落', 1)
@@ -277,8 +274,8 @@ test('setBlockLocked: block operations, their undo and taking them back wait for
   await caret(page, '#list li', '一つ目', 1)
   await act(page, 'duplicate')
   await page.evaluate(() => window.mendTest.editor().setBlockLocked(true))
+  expect((await state(page)).selection).toMatchObject({ path: ['li', 'ul', 'body'] })
   expect((await state(page)).block).toMatchObject({
-    path: ['li'],
     canDuplicate: false,
     canDelete: false,
     canMoveUp: false,
