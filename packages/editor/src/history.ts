@@ -97,6 +97,60 @@ export type BlockEntry<N, B> =
       readonly element: B
       readonly time: number
     }
+  /** Phase 4: an empty row (`copy`) put after the row `element`, with `line` before it (like a duplicate). */
+  | {
+      readonly kind: 'block'
+      readonly action: 'insertRow'
+      readonly op: BlockOp
+      readonly element: B
+      readonly copy: B
+      readonly line: N | undefined
+      readonly time: number
+    }
+  /** Phase 4: an empty cell after the cell of the column of `element` in every row. */
+  | {
+      readonly kind: 'block'
+      readonly action: 'insertColumn'
+      readonly op: BlockOp
+      readonly element: B
+      readonly cells: readonly CellInsertion<N, B>[]
+      readonly time: number
+    }
+  /** Phase 4: the cell of the column of `element` deleted in every row (each like a block deletion). */
+  | {
+      readonly kind: 'block'
+      readonly action: 'deleteColumn'
+      readonly op: BlockOp
+      readonly element: B
+      readonly cells: readonly CellRemoval<N, B>[]
+      readonly time: number
+    }
+  /** Phase 4: the cell of the column of `element` swapped with its neighbour in every row (`cells`). */
+  | {
+      readonly kind: 'block'
+      readonly action: 'moveColumn'
+      readonly op: BlockOp
+      readonly element: B
+      readonly cells: readonly B[]
+      readonly time: number
+    }
+
+/** A new cell: `gap` (whitespace, if any) and `cell` follow `after`. */
+export interface CellInsertion<N, B> {
+  readonly after: B
+  readonly gap: N | undefined
+  readonly cell: B
+}
+
+/** A deleted cell: child `index` of `parent`; the text before it, `prev`, went from `prevBefore` to `prevAfter`. */
+export interface CellRemoval<N, B> {
+  readonly element: B
+  readonly parent: B
+  readonly index: number
+  readonly prev: N | undefined
+  readonly prevBefore: string
+  readonly prevAfter: string
+}
 
 /**
  * A block operation taken back on its own from the change list (P3-3): `entry` was operation `index` of the unsaved
@@ -296,7 +350,35 @@ export function mapNodes<N, B, M, C>(
   const mapBlock = (part: BlockEntry<N, B>): BlockEntry<M, C> | undefined => {
     const element = br(part.element)
     if (element === undefined) return undefined
-    if (part.action === 'duplicate') {
+    const all = <T>(list: readonly (T | undefined)[]): list is readonly T[] =>
+      list.every((x) => x !== undefined)
+    if (part.action === 'insertColumn') {
+      const cells = part.cells.map((c) => {
+        const after = br(c.after)
+        const cell = br(c.cell)
+        const gap = optional(c.gap)
+        return after === undefined || cell === undefined || !gap.ok
+          ? undefined
+          : { after, cell, gap: gap.node }
+      })
+      return all(cells) ? { ...part, element, cells } : undefined
+    }
+    if (part.action === 'deleteColumn') {
+      const cells = part.cells.map((c) => {
+        const el = br(c.element)
+        const parent = br(c.parent)
+        const prev = optional(c.prev)
+        return el === undefined || parent === undefined || !prev.ok
+          ? undefined
+          : { ...c, element: el, parent, prev: prev.node }
+      })
+      return all(cells) ? { ...part, element, cells } : undefined
+    }
+    if (part.action === 'moveColumn') {
+      const cells = part.cells.map(br)
+      return all(cells) ? { ...part, element, cells } : undefined
+    }
+    if (part.action === 'duplicate' || part.action === 'insertRow') {
       const copy = br(part.copy)
       const line = optional(part.line)
       return copy === undefined || !line.ok

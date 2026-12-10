@@ -12,6 +12,7 @@ import {
   lineBreakBefore,
   normalizeEditedValue,
   prepareSave as coreSave,
+  tableOptions,
   type AttributeEdit,
   type BlockOp,
   type BlockOptions,
@@ -41,6 +42,8 @@ import {
   type AttrEntry,
   type BlockEntry,
   type BreakEntry,
+  type CellInsertion,
+  type CellRemoval,
   type EntryKind,
   type History,
   type HistoryEntry,
@@ -85,8 +88,8 @@ export interface ChangeEntry {
    * changed, added or removed (Phase 4, `attribute`).
    */
   readonly kind: 'text' | 'remove' | 'block' | 'attr'
-  /** For 'block': the operation. */
-  readonly action?: BlockAction
+  /** For 'block': the operation (a block operation, or a row or column operation of a table, Phase 4). */
+  readonly action?: BlockAction | TableAction
   /** For 'attr': the attribute and its values in the source and now (null: the attribute is not there). */
   readonly attribute?: {
     readonly name: string
@@ -128,6 +131,7 @@ export interface EditorState {
   readonly formatting: FormattingState
   readonly selection: SelectionState
   readonly block: BlockState
+  readonly table: TableState
   readonly attributes: AttributeState
 }
 
@@ -151,6 +155,28 @@ export interface BlockState {
 }
 
 export type BlockAction = 'duplicate' | 'delete' | 'moveUp' | 'moveDown'
+
+/** Row and column operations of a table (Phase 4): new rows go below, new columns to the right. */
+export type TableAction =
+  | 'insertRow'
+  | 'deleteRow'
+  | 'moveRowUp'
+  | 'moveRowDown'
+  | 'insertColumn'
+  | 'deleteColumn'
+  | 'moveColumnLeft'
+  | 'moveColumnRight'
+
+/**
+ * Table operations on the row and column of the innermost cell around the caret (Phase 4); every action is false
+ * outside tables whose rows and columns can be edited, and while block operations are locked.
+ */
+export interface TableState {
+  readonly can: Readonly<Record<TableAction, boolean>>
+  /** 0-based row (in the table) and column of the cell, -1 when there is none. */
+  readonly row: number
+  readonly column: number
+}
 
 /** The attributes of the chosen element (Phase 4). */
 export interface AttributeState {
@@ -247,6 +273,11 @@ export interface MendEditor {
    */
   readonly blockAction: (action: BlockAction) => boolean
   /**
+   * Phase 4: an operation on the row or column of the cell around the caret (recorded in the undo history, and listed
+   * in the change list as one change). Returns false when nothing was done.
+   */
+  readonly tableAction: (action: TableAction) => boolean
+  /**
    * Phase 3: while true, block operations, taking them back and undo/redo of them do nothing (call it around writing
    * a save: they would change what the save wrote). Text editing goes on.
    */
@@ -336,6 +367,29 @@ type Entry = HistoryEntry<Text, Element>
 const SUMMARY_LENGTH = 30
 
 const NO_FORMATTING: FormattingState = { canWrap: false, active: {} }
+
+const TABLE_ACTIONS: readonly TableAction[] = [
+  'insertRow',
+  'deleteRow',
+  'moveRowUp',
+  'moveRowDown',
+  'insertColumn',
+  'deleteColumn',
+  'moveColumnLeft',
+  'moveColumnRight',
+]
+
+const NO_TABLE: TableState = {
+  can: Object.fromEntries(TABLE_ACTIONS.map((a) => [a, false])) as Record<TableAction, boolean>,
+  row: -1,
+  column: -1,
+}
+
+const sameTable = (a: TableState, b: TableState | undefined): boolean =>
+  b !== undefined &&
+  a.row === b.row &&
+  a.column === b.column &&
+  TABLE_ACTIONS.every((t) => a.can[t] === b.can[t])
 
 const NO_ATTRIBUTES: AttributeState = { element: null, items: [], canEdit: false, reason: null }
 
@@ -445,7 +499,7 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
     BlockOp,
     {
       readonly seq: number
-      readonly action: BlockAction
+      readonly action: BlockAction | TableAction
       readonly summary: string
       readonly label: string
     }
@@ -1033,25 +1087,46 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
   }
 
   /** Applies the DOM part of a block entry. Throws when the DOM is not where the entry expects it. */
+  /** Deletes an element (a block, or a cell of a column) with the line break before it, or puts it back. */
+  const applyRemoval = (r: CellRemoval<Text, Element>, forward: boolean): void => {
+    if (forward) {
+      r.element.remove()
+      if (r.prev && r.prevAfter === '') r.prev.remove()
+      else if (r.prev) r.prev.data = r.prevAfter
+    } else {
+      if (r.prev && r.prevAfter === '') {
+        r.parent.insertBefore(r.prev, r.parent.childNodes[r.index - 1] ?? null)
+      }
+      if (r.prev) r.prev.data = r.prevBefore
+      r.parent.insertBefore(r.element, r.parent.childNodes[r.index] ?? null)
+    }
+  }
+
   const applyBlockDom = (e: BlockEntry<Text, Element>, forward: boolean): void => {
-    if (e.action === 'duplicate') {
+    if (e.action === 'duplicate' || e.action === 'insertRow') {
       if (forward) e.element.after(...(e.line ? [e.line] : []), e.copy)
       else {
         e.copy.remove()
         e.line?.remove()
       }
     } else if (e.action === 'delete') {
-      if (forward) {
-        e.element.remove()
-        if (e.prev && e.prevAfter === '') e.prev.remove()
-        else if (e.prev) e.prev.data = e.prevAfter
-      } else {
-        if (e.prev && e.prevAfter === '') {
-          e.parent.insertBefore(e.prev, e.parent.childNodes[e.index - 1] ?? null)
-        }
-        if (e.prev) e.prev.data = e.prevBefore
-        e.parent.insertBefore(e.element, e.parent.childNodes[e.index] ?? null)
-      }
+      applyRemoval(e, forward)
+    } else if (e.action === 'insertColumn') {
+      if (forward) e.cells.forEach((c) => c.after.after(...(c.gap ? [c.gap] : []), c.cell))
+      else
+        [...e.cells].reverse().forEach((c) => {
+          c.cell.remove()
+          c.gap?.remove()
+        })
+    } else if (e.action === 'deleteColumn') {
+      ;(forward ? e.cells : [...e.cells].reverse()).forEach((c) => applyRemoval(c, forward))
+    } else if (e.action === 'moveColumn') {
+      const left = e.op.kind === 'moveColumn' && e.op.direction === 'left'
+      e.cells.forEach((cell) => {
+        const other = forward === left ? cell.previousElementSibling : cell.nextElementSibling
+        if (!other) throw new Error(`Mend: no cell to swap a moved <${cell.localName}> with`)
+        swapNodes(cell, other)
+      })
     } else {
       // Moved up: swapped with the element before it, which is after it afterwards (and the other way round).
       const up = e.op.kind === 'move' && e.op.direction === 'up'
@@ -1091,6 +1166,85 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
   }
   const currentContext = (): BlockContext => ({ source: mend.source, recordOf: recordOfNode })
 
+  // --- Tables (Phase 4): the DOM side of the row and column operations, by the same rules as core ---
+  const TABLE_SECTIONS = new Set(['thead', 'tbody', 'tfoot'])
+  const isCell = (n: Node | null | undefined): n is Element =>
+    n?.nodeType === Node.ELEMENT_NODE &&
+    ((n as Element).localName === 'td' || (n as Element).localName === 'th')
+  /** The rows of a table in document order (directly in it, or in its sections). */
+  const rowsOfTable = (table: Element): Element[] =>
+    Array.from(table.children).flatMap((c) =>
+      c.localName === 'tr'
+        ? [c]
+        : TABLE_SECTIONS.has(c.localName)
+          ? Array.from(c.children).filter((r) => r.localName === 'tr')
+          : [],
+    )
+  const cellsOfRow = (row: Element): Element[] => Array.from(row.children).filter(isCell)
+  /** The cell of the column of `cell` in every row of its table, in document order. */
+  const columnCells = (cell: Element): Element[] | undefined => {
+    const row = cell.parentElement
+    const table = row?.closest('table')
+    if (!row || !table) return undefined
+    const column = cellsOfRow(row).indexOf(cell)
+    const out = rowsOfTable(table).map((r) => cellsOfRow(r)[column])
+    return column >= 0 && out.every((c) => c !== undefined) ? out : undefined
+  }
+  /** An empty copy of an element (its attributes without id; changed attributes stay changed, as in a duplicate). */
+  const emptyShell = (el: Element): Element => {
+    const copy = el.cloneNode(false) as Element
+    copy.removeAttribute('id')
+    const names = attrTouched.get(el)
+    if (names) attrTouched = new Map([...attrTouched, [copy, names]])
+    return copy
+  }
+  /** A new cell: an empty copy holding the empty text that core makes a record of. */
+  const emptyCell = (cell: Element): Element => {
+    const copy = emptyShell(cell)
+    copy.append(doc.createTextNode(''))
+    return copy
+  }
+
+  /** How deleting `element` changes the DOM: it goes with the line break and indentation before it. */
+  const removalOf = (
+    element: Element,
+    ctx: BlockContext,
+  ): CellRemoval<Text, Element> | undefined => {
+    const parent = element.parentElement
+    if (!parent) return undefined
+    const prev = element.previousSibling
+    const prevRecord = isText(prev) ? ctx.recordOf(prev) : undefined
+    const lineBreak = prevRecord ? lineBreakBefore(ctx.source, prevRecord) : undefined
+    return {
+      element,
+      parent,
+      index: Array.prototype.indexOf.call(parent.childNodes, element) as number,
+      prev: lineBreak && isText(prev) ? prev : undefined,
+      prevBefore: isText(prev) ? prev.data : '',
+      prevAfter: lineBreak?.rest ?? '',
+    }
+  }
+
+  /** The elements an entry adds to the DOM, removes from it, or both (with its target). */
+  const addedBy = (e: BlockEntry<Text, Element>): Element[] =>
+    e.action === 'duplicate' || e.action === 'insertRow'
+      ? [e.copy]
+      : e.action === 'insertColumn'
+        ? e.cells.map((c) => c.cell)
+        : []
+  const removedBy = (e: BlockEntry<Text, Element>): Element[] =>
+    e.action === 'delete'
+      ? [e.element]
+      : e.action === 'deleteColumn'
+        ? e.cells.map((c) => c.element)
+        : []
+  const entryElements = (e: BlockEntry<Text, Element>): Element[] => [
+    e.element,
+    ...addedBy(e),
+    ...removedBy(e),
+    ...(e.action === 'moveColumn' ? e.cells : []),
+  ]
+
   /**
    * The history entry of a block operation on `element`, made against the DOM as it is now. `reuse` (the entry made
    * before, when an earlier operation is taken back) keeps its copy and its line break text when it fits.
@@ -1124,20 +1278,71 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
       return { kind: 'block', action: 'duplicate', op, element, copy, line, time }
     }
     if (op.kind === 'delete') {
-      const parent = element.parentElement
-      if (!parent) return undefined
-      return {
-        kind: 'block',
-        action: 'delete',
-        op,
-        element,
-        parent,
-        index: Array.prototype.indexOf.call(parent.childNodes, element) as number,
-        prev: lineBreak && isText(prev) ? prev : undefined,
-        prevBefore: isText(prev) ? prev.data : '',
-        prevAfter: lineBreak?.rest ?? '',
-        time,
+      const removal = removalOf(element, ctx)
+      return removal ? { kind: 'block', action: 'delete', op, ...removal, time } : undefined
+    }
+    if (op.kind === 'insertRow') {
+      const old = reuse?.action === 'insertRow' ? reuse : undefined
+      // The row's start tag (without id), its whitespace and empty cells; comments are left out.
+      let copy = old?.copy
+      if (!copy) {
+        const row = emptyShell(element)
+        for (const child of Array.from(element.childNodes)) {
+          const last = row.lastChild
+          if (isText(child) && isText(last)) last.data += child.data
+          else if (isText(child)) row.append(doc.createTextNode(child.data))
+          else if (isCell(child)) row.append(emptyCell(child))
+        }
+        copy = row
       }
+      // The line break before the row, or (for the first row of an implicit <tbody>) the one after it.
+      const next = element.nextSibling
+      const nextRecord = isText(next) ? ctx.recordOf(next) : undefined
+      const rowBreak =
+        lineBreak ?? (nextRecord ? lineBreakBefore(ctx.source, nextRecord) : undefined)
+      const line =
+        rowBreak === undefined
+          ? undefined
+          : old?.line?.data === rowBreak.value
+            ? old.line
+            : doc.createTextNode(rowBreak.value)
+      return { kind: 'block', action: 'insertRow', op, element, copy, line, time }
+    }
+    if (op.kind === 'insertColumn') {
+      const column = columnCells(element)
+      if (!column) return undefined
+      const old =
+        reuse?.action === 'insertColumn' && reuse.cells.length === column.length ? reuse : undefined
+      const cells = column.map((cell, i): CellInsertion<Text, Element> => {
+        // The whitespace between this cell and the next one (or the previous one, for the last cell).
+        const after = cell.nextSibling
+        const before = cell.previousSibling
+        const gapNode =
+          isText(after) && after.nextSibling?.nodeType === Node.ELEMENT_NODE
+            ? after
+            : isText(before)
+              ? before
+              : undefined
+        const gapText = gapNode?.data ?? ''
+        const was = old?.cells[i]
+        const gap =
+          gapText === ''
+            ? undefined
+            : was?.gap?.data === gapText
+              ? was.gap
+              : doc.createTextNode(gapText)
+        return { after: cell, gap, cell: was?.cell ?? emptyCell(cell) }
+      })
+      return { kind: 'block', action: 'insertColumn', op, element, cells, time }
+    }
+    if (op.kind === 'deleteColumn') {
+      const cells = columnCells(element)?.map((cell) => removalOf(cell, ctx))
+      if (!cells || !cells.every((c) => c !== undefined)) return undefined
+      return { kind: 'block', action: 'deleteColumn', op, element, cells, time }
+    }
+    if (op.kind === 'moveColumn') {
+      const cells = columnCells(element)
+      return cells ? { kind: 'block', action: 'moveColumn', op, element, cells, time } : undefined
     }
     return { kind: 'block', action: 'move', op, element, time }
   }
@@ -1171,12 +1376,7 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
       removedElements = oldRemoved
       return false
     }
-    const affected =
-      e.action === 'duplicate' && forward
-        ? [e.copy]
-        : e.action === 'delete' && !forward
-          ? [e.element]
-          : []
+    const affected = forward ? addedBy(e) : removedBy(e)
     if (switchView(nextOps, next.view, affected)) return true
     rollbackDom(inverse)
     removedElements = oldRemoved
@@ -1240,7 +1440,7 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
       removedElements = oldRemoved
       return false
     }
-    const affected = [u.entry.element, ...(u.entry.action === 'duplicate' ? [u.entry.copy] : [])]
+    const affected = [...entryElements(u.entry), ...u.after.flatMap(entryElements)]
     if (switchView(nextOps, next.view, affected)) return true
     rollbackDom(inverse)
     removedElements = oldRemoved
@@ -1311,10 +1511,7 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
         runDomSteps([[made, true]], inverse)
         after.push(made)
       }
-      const affected = [
-        entry.element,
-        ...after.map((a) => (a.action === 'duplicate' ? a.copy : a.element)),
-      ]
+      const affected = [...entryElements(entry), ...after.flatMap(entryElements)]
       if (!switchView(nextOps, next.view, affected)) throw new Error('the DOM does not match')
       commit({ kind: 'unblock', entry, index, before, after, removals, time: Date.now() })
       return true
@@ -1620,6 +1817,110 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
     return true
   }
 
+  // --- Table operations (Phase 4) ---
+  interface TableTarget {
+    readonly cell: Element
+    readonly row: Element
+    readonly table: Element
+    readonly cellOptions: ReturnType<typeof tableOptions>
+    readonly rowOptions: ReturnType<typeof tableOptions>
+  }
+
+  /** The innermost cell around the selection and its row, when its table can be edited. */
+  const tableTarget = (): TableTarget | undefined => {
+    if (readOnly !== null || composing) return undefined
+    let cell: Element | null = selectionStart()
+    while (cell && cell.localName !== 'td' && cell.localName !== 'th') cell = cell.parentElement
+    const row = cell?.parentElement
+    const table = row?.closest('table')
+    if (!cell || !row || !table) return undefined
+    const start = (el: Element): number | undefined => map.elementOf.get(el)?.startTag?.start
+    const cellAt = start(cell)
+    const rowAt = start(row)
+    if (cellAt === undefined || rowAt === undefined) return undefined
+    const cellOptions = tableOptions(mend, cellAt)
+    const rowOptions = tableOptions(mend, rowAt)
+    return cellOptions && rowOptions ? { cell, row, table, cellOptions, rowOptions } : undefined
+  }
+
+  const tableInfo = (): TableState => {
+    const t = tableTarget()
+    if (!t || t.cellOptions?.kind !== 'cell' || t.rowOptions?.kind !== 'row') return NO_TABLE
+    const c = t.cellOptions
+    const r = t.rowOptions
+    const can = (allowed: boolean): boolean => !blockLocked && allowed
+    return {
+      can: {
+        insertRow: can(r.insert),
+        deleteRow: can(r.delete),
+        moveRowUp: can(r.moveUp),
+        moveRowDown: can(r.moveDown),
+        insertColumn: can(c.insert),
+        deleteColumn: can(c.delete),
+        moveColumnLeft: can(c.moveLeft),
+        moveColumnRight: can(c.moveRight),
+      },
+      row: rowsOfTable(t.table).indexOf(t.row),
+      column: cellsOfRow(t.row).indexOf(t.cell),
+    }
+  }
+
+  const tableAction = (action: TableAction): boolean => {
+    if (readOnly !== null || composing || blockLocked) return false
+    flush()
+    const t = tableTarget()
+    if (!t || !tableInfo().can[action]) return false
+    const onRow = action.endsWith('Row') || action.startsWith('moveRow')
+    const element = onRow ? t.row : t.cell
+    const target = map.elementOf.get(element)
+    const ref = target ? view.refOf(target) : undefined
+    if (!target || !ref) return false
+    const op: BlockOp =
+      action === 'insertRow'
+        ? { kind: 'insertRow', id: nextOpId, target: ref }
+        : action === 'deleteRow'
+          ? { kind: 'delete', target: ref }
+          : action === 'moveRowUp' || action === 'moveRowDown'
+            ? { kind: 'move', target: ref, direction: action === 'moveRowUp' ? 'up' : 'down' }
+            : action === 'insertColumn'
+              ? { kind: 'insertColumn', id: nextOpId, target: ref }
+              : action === 'deleteColumn'
+                ? { kind: 'deleteColumn', target: ref }
+                : {
+                    kind: 'moveColumn',
+                    target: ref,
+                    direction: action === 'moveColumnLeft' ? 'left' : 'right',
+                  }
+    const entry = makeEntry(op, element, currentContext(), Date.now())
+    if (!entry) return false
+    const sel = selection()
+    const kept =
+      sel && sel.anchorNode && sel.focusNode
+        ? ([sel.anchorNode, sel.anchorOffset, sel.focusNode, sel.focusOffset] as const)
+        : undefined
+    const neighbour = element.nextElementSibling ?? element.previousElementSibling
+    // A column is summed up by its first cell (the heading, usually).
+    const column = onRow ? undefined : columnCells(t.cell)
+    const shown = column?.[0] ?? element
+    const label = mend.records[firstRecord(target.children)]?.label ?? elementLabel(element)
+    const summary = summarize(shown)
+    if (!applyBlock(entry, true)) return false
+    if (op.kind === 'insertRow' || op.kind === 'insertColumn') nextOpId += 1
+    blockInfos.set(op, { seq: nextBlockSeq, action, summary, label })
+    nextBlockSeq += 1
+    if (entry.action === 'insertRow') caretInto(entry.copy)
+    else if (entry.action === 'insertColumn') {
+      caretInto(entry.cells.find((c) => c.after === element)?.cell)
+    } else if (entry.action === 'delete' || entry.action === 'deleteColumn') caretInto(neighbour)
+    else {
+      if (kept && kept[0].isConnected && kept[2].isConnected) sel?.setBaseAndExtent(...kept)
+      element.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+    }
+    selectionInnermost = undefined
+    commit(entry)
+    return true
+  }
+
   const applyText = (e: TextEntry<Text>, forward: boolean): void => {
     const [from, to] = forward ? [e.before, e.after] : [e.after, e.before]
     writeText(e.node, to)
@@ -1649,7 +1950,13 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
         })
         return
       }
-      caretInto(e.action === 'duplicate' && forward ? e.copy : e.element)
+      caretInto(
+        forward && (e.action === 'duplicate' || e.action === 'insertRow')
+          ? e.copy
+          : forward && e.action === 'insertColumn'
+            ? e.cells.find((c) => c.after === e.element)?.cell
+            : e.element,
+      )
     } else if (e.kind === 'unblock') {
       if (!applyUnblock(e, forward)) {
         setReadOnly({
@@ -2008,6 +2315,7 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
       !sameFormatting(formattingInfo(), state.formatting) ||
       !sameSelection(selectionInfo(elementsAround()), state.selection) ||
       !sameBlock(blockInfo(), state.block) ||
+      !sameTable(tableInfo(), state.table) ||
       chosenElement()?.element !== framedBlock
     ) {
       caretNode = editable
@@ -2074,9 +2382,9 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
 
   /** The DOM element a block operation shows: the copy, or the moved block (undefined for a deletion). */
   const blockElementOf = (op: BlockOp): Element | undefined => {
-    if (op.kind === 'delete') return undefined
+    if (op.kind === 'delete' || op.kind === 'deleteColumn') return undefined
     const ref: ElementRef =
-      op.kind === 'duplicate'
+      op.kind === 'duplicate' || op.kind === 'insertRow' || op.kind === 'insertColumn'
         ? { offset: op.target.offset, copies: [op.id, ...(op.target.copies ?? [])] }
         : op.target
     const d = view.elementOf(ref)
@@ -2109,8 +2417,14 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
     op: BlockOp,
   ): { readonly parent: Element; readonly index: number } | undefined => {
     const e = blockEntries().get(op)
-    if (e?.action !== 'delete') return undefined
-    return { parent: e.parent, index: e.index - (e.prev && e.prevAfter === '' ? 1 : 0) }
+    const r =
+      e?.action === 'delete'
+        ? e
+        : e?.action === 'deleteColumn'
+          ? e.cells.find((c) => c.element === e.element)
+          : undefined
+    if (!r) return undefined
+    return { parent: r.parent, index: r.index - (r.prev && r.prevAfter === '' ? 1 : 0) }
   }
 
   const updateHighlights = (changes: readonly ChangeEntry[]): void => {
@@ -2271,7 +2585,8 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
       const id = `block:${info.seq}`
       const el = blockElementOf(op)
       const d = el ? map.elementOf.get(el) : undefined
-      const place = op.kind === 'delete' ? deletedPlace(op) : undefined
+      const place =
+        op.kind === 'delete' || op.kind === 'deleteColumn' ? deletedPlace(op) : undefined
       positions.set(
         id,
         d?.startTag?.start ??
@@ -2289,8 +2604,9 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
           action: info.action,
           recordId,
           label: mend.records[recordId]?.label ?? info.label,
-          before: info.action === 'duplicate' ? '' : info.summary,
-          after: info.action === 'delete' ? '' : summary,
+          before:
+            info.action === 'duplicate' || info.action.startsWith('insert') ? '' : info.summary,
+          after: info.action.startsWith('delete') ? '' : summary,
         },
       ]
     })
@@ -2355,6 +2671,7 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
       formatting: formattingInfo(),
       selection: selectionInfo(around),
       block: blockInfo(around),
+      table: tableInfo(),
       attributes: attributesInfo(around),
     }
     updateHighlights(changes)
@@ -2641,6 +2958,7 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
     },
     setAttribute,
     blockAction,
+    tableAction,
     setBlockLocked: (locked) => {
       if (blockLocked === locked) return
       blockLocked = locked
@@ -2939,8 +3257,7 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
       // Saved block operations are part of the source as well; so are deletions, and with them the history of the
       // texts inside deleted blocks. An undone block operation cannot be redone after the save.
       // Blocks out of the DOM after the block operations: deleted ones and copies whose duplicate was taken back.
-      const blockRoots = (e: BlockEntry<Text, Element>): Element[] =>
-        e.action === 'duplicate' ? [e.element, e.copy] : [e.element]
+      const blockRoots = entryElements
       const deleted = history.undo
         .flatMap((e) =>
           e.kind === 'block'

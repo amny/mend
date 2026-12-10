@@ -14,5 +14,7 @@ export {
   type SearchState,
   type SelectionState,
   type Shortcut,
+  type TableAction,
+  type TableState,
 } from './editor'
 export { createPreview, type Preview } from './preview'
