@@ -13,7 +13,7 @@ export const BLOCK_ACTIONS: readonly {
 ]
 
 /** Names of the table operations (Phase 4), as the change list shows them. */
-const TABLE_ACTION_LABELS: Readonly<Record<TableAction, string>> = {
+export const TABLE_ACTION_LABELS: Readonly<Record<TableAction, string>> = {
   insertRow: '行を追加',
   deleteRow: '行を削除',
   moveRowUp: '行を上へ',

@@ -8,6 +8,7 @@ import {
   type BlockAction,
   type BlockState,
   type ChangeEntry,
+  type TableAction,
   type EditorState,
   type MendEditor,
   type PreparedSave,
@@ -30,13 +31,15 @@ import {
   type Message,
 } from '../lib/messages'
 import { consumeSaveFault } from '../testHooks'
+import { AttributePanel } from './AttributePanel'
 import { BlockPath, BlockToolbar } from './BlockToolbar'
 import { ChangeList } from './ChangeList'
 import { Dialog, Toast } from './Dialog'
 import { FormatToolbar } from './FormatToolbar'
-import { Logo, RedoIcon, RefreshIcon, SearchIcon, UndoIcon, WarningIcon } from './Icons'
+import { Logo, RedoIcon, RefreshIcon, SearchIcon, TagIcon, UndoIcon, WarningIcon } from './Icons'
 import { LinkDialog } from './LinkDialog'
 import { SearchBar } from './SearchBar'
+import { TableBar } from './TableBar'
 
 export interface EditorScreenProps {
   readonly file: OpenedFile
@@ -96,6 +99,7 @@ export function EditorScreen({
   const [modal, setModal] = useState<Modal | null>(null)
   const [toast, setToast] = useState<{ title: string; body: string } | null>(null)
   const [saving, setSaving] = useState(false)
+  const [panelOpen, setPanelOpen] = useState(false)
 
   const doc = useMemo(() => parseDocument(initialSource), [initialSource])
   const unmappable = useMemo(
@@ -217,6 +221,17 @@ export function EditorScreen({
     editor.blockAction(action)
     editor.focus()
   }
+
+  // --- Tables and attributes (Phase 4) ---
+  const tableAction = (action: TableAction): void => {
+    const editor = editorRef.current
+    if (!editor) return
+    editor.tableAction(action)
+    editor.focus()
+  }
+
+  const setAttribute = (name: string, value: string | null): boolean =>
+    editorRef.current?.setAttribute(name, value) ?? false
 
   const revertChange = (change: ChangeEntry): void => {
     const editor = editorRef.current
@@ -383,6 +398,16 @@ export function EditorScreen({
           disabled={!state || readOnly !== null || mode !== 'edit' || blockLocked}
           onAction={blockAction}
         />
+        <button
+          type="button"
+          className="icon-button"
+          aria-label="属性パネル"
+          title="属性パネル"
+          aria-pressed={panelOpen}
+          onClick={() => setPanelOpen((open) => !open)}
+        >
+          <TagIcon />
+        </button>
         <span className="topbar-divider" />
         <button
           type="button"
@@ -431,7 +456,7 @@ export function EditorScreen({
         </button>
       </header>
 
-      <div className="workspace">
+      <div className={`workspace${panelOpen ? ' workspace-with-panel' : ''}`}>
         <ChangeList
           changes={changes}
           activeId={activeChange}
@@ -470,6 +495,9 @@ export function EditorScreen({
               }}
             />
           )}
+          {mode === 'edit' && state && readOnly === null && state.table.row >= 0 && (
+            <TableBar table={state.table} disabled={blockLocked} onAction={tableAction} />
+          )}
           <div className="view" hidden={mode !== 'edit'} ref={editorHost} />
           <div className="view" hidden={mode !== 'preview'}>
             {previewError && (
@@ -481,6 +509,23 @@ export function EditorScreen({
             <div className="preview-frame" ref={previewHost} />
           </div>
         </main>
+        {panelOpen && (
+          <AttributePanel
+            // Errors and unfinished input belong to the element they were made on.
+            key={state ? `${state.selection.path.join('>')}#${state.selection.level}` : ''}
+            attributes={
+              state && readOnly === null
+                ? state.attributes
+                : { element: null, items: [], canEdit: false, reason: null }
+            }
+            disabled={mode !== 'edit'}
+            onSet={setAttribute}
+            onClose={() => {
+              setPanelOpen(false)
+              editorRef.current?.focus()
+            }}
+          />
+        )}
       </div>
 
       <footer className="statusbar">

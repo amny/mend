@@ -1,6 +1,7 @@
 // Side panel: unsaved changes per text node, with "この変更を戻す" (E-06).
 import type { ReactElement } from 'react'
 import type { ChangeEntry } from '@mend/editor'
+import { attributeText } from '../lib/attributes'
 import { blockActionLabel } from '../lib/blocks'
 import { visibleText } from '../lib/format'
 import { ShieldIcon } from './Icons'
@@ -49,14 +50,28 @@ export function ChangeList({
                   {c.kind === 'block' && c.action && (
                     <span className="change-badge">{blockActionLabel(c.action)}</span>
                   )}
+                  {c.kind === 'attr' && <span className="change-badge">属性</span>}
                   {c.label}
                 </div>
-                {/* A copy has no "before", a deletion no "after" (the other side says what it was). */}
-                {(c.kind !== 'block' || c.before !== '') && (
-                  <del className="change-before">{visibleText(c.before)}</del>
-                )}
-                {(c.kind !== 'block' || c.after !== '') && (
-                  <ins className="change-after">{visibleText(c.after)}</ins>
+                {c.kind === 'attr' && c.attribute ? (
+                  <>
+                    <del className="change-before">
+                      {attributeText(c.attribute.name, c.attribute.before)}
+                    </del>
+                    <ins className="change-after">
+                      {attributeText(c.attribute.name, c.attribute.after)}
+                    </ins>
+                  </>
+                ) : (
+                  <>
+                    {/* A copy has no "before", a deletion no "after" (the other side says what it was). */}
+                    {(c.kind !== 'block' || c.before !== '') && (
+                      <del className="change-before">{visibleText(c.before)}</del>
+                    )}
+                    {(c.kind !== 'block' || c.after !== '') && (
+                      <ins className="change-after">{visibleText(c.after)}</ins>
+                    )}
+                  </>
                 )}
                 {!readOnly && (
                   <button

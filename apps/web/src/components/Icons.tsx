@@ -164,3 +164,31 @@ export const MoveDownIcon = (): ReactElement => (
     <path d="m18 13-6 6-6-6" />
   </Icon>
 )
+
+export const MoveLeftIcon = (): ReactElement => (
+  <Icon>
+    <path d="M19 12H5" />
+    <path d="m11 6-6 6 6 6" />
+  </Icon>
+)
+
+export const MoveRightIcon = (): ReactElement => (
+  <Icon>
+    <path d="M5 12h14" />
+    <path d="m13 6 6 6-6 6" />
+  </Icon>
+)
+
+export const TagIcon = (): ReactElement => (
+  <Icon>
+    <path d="M3 12V4a1 1 0 0 1 1-1h8l9 9-9 9z" />
+    <circle cx="8" cy="8" r="1.5" />
+  </Icon>
+)
+
+export const LockIcon = (): ReactElement => (
+  <Icon size={14}>
+    <rect x="5" y="11" width="14" height="10" rx="2" />
+    <path d="M8 11V7a4 4 0 0 1 8 0v4" />
+  </Icon>
+)
