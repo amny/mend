@@ -2,6 +2,8 @@
 // installFakeFileSystem is serialized into the page by addInitScript, so it must not reference anything outside
 // its own body.
 
+import type { MendTestHooks } from '../src/testHooksTypes'
+
 export interface FakeFileSystem {
   /** Creates or replaces a file, as another app would (new timestamp). */
   readonly put: (name: string, base64: string) => void
@@ -24,7 +26,7 @@ declare global {
   interface Window {
     __fakeFs: FakeFileSystem
     /** Compiled into the app only with VITE_MEND_TEST_HOOKS=1 (src/testHooks.ts). */
-    __mendTestHooks?: { readonly failNextSave: () => void }
+    __mendTestHooks?: MendTestHooks
   }
 }
 

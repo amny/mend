@@ -43,18 +43,30 @@ export interface FileAdapter {
   readonly openFile: (file: File) => Promise<OpenedFile>
   /** F-05: true when the file on disk changed after it was opened or saved. */
   readonly modifiedOnDisk: (file: OpenedFile) => Promise<boolean>
+  /** The bytes on disk now (the history records an outside change before it is overwritten). */
+  readonly readBytes: (file: OpenedFile) => Promise<Uint8Array>
   /** F-02: overwrites the file. Only verified sources may be passed. */
   readonly save: (file: OpenedFile, source: string) => Promise<OpenedFile>
   /** F-03: asks for a new location. Resolves null when the user cancels. */
   readonly saveAs: (file: OpenedFile, source: string) => Promise<OpenedFile | null>
 }
 
-/** S-04: called after every successful write (future Git history). Empty in the MVP. */
-export type AfterSaveHook = (
-  oldSource: string,
-  newSource: string,
-  meta: { readonly name: string },
-) => Promise<void>
+/** One successful write, as the save passes it to the after-save hook. */
+export interface SavedFile {
+  /** The file before the save: as opened, or as Mend last wrote it. */
+  readonly before: OpenedFile
+  /** The file as written (it has a handle). */
+  readonly after: OpenedFile
+  /** Patches the save wrote. */
+  readonly changes: number
+  /** Written to a location the user picked (別名で保存, or a file without a handle). */
+  readonly asNew: boolean
+  /** The bytes on disk just before an overwrite that the user confirmed after an outside change. */
+  readonly onDisk?: Uint8Array
+}
+
+/** S-04: called after every successful write; records the save in the file's history (P5-2). */
+export type AfterSaveHook = (saved: SavedFile) => Promise<void>
 
 const HTML_TYPES: FilePickerAcceptType[] = [
   { description: 'HTML', accept: { 'text/html': ['.html', '.htm'] } },
@@ -198,6 +210,19 @@ export function createWebFileAdapter(win: Window = window): FileAdapter {
         throw new FileError(
           'read-failed',
           `Could not check ${file.name} before saving: ${describe(error)}`,
+          file.name,
+          { cause: error },
+        )
+      }
+    },
+    readBytes: async (file) => {
+      if (!file.handle) throw new FileError('unsupported', `${file.name} has no handle to read`)
+      try {
+        return new Uint8Array(await (await file.handle.getFile()).arrayBuffer())
+      } catch (error: unknown) {
+        throw new FileError(
+          'read-failed',
+          `Could not read ${file.name} before overwriting it: ${describe(error)}`,
           file.name,
           { cause: error },
         )

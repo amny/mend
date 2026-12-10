@@ -112,7 +112,7 @@ export function EditorScreen({
   fileRef.current = file
 
   const write = useCallback(
-    async (prepared: PreparedSave, asNew: boolean): Promise<void> => {
+    async (prepared: PreparedSave, asNew: boolean, onDisk?: Uint8Array): Promise<void> => {
       const editor = editorRef.current
       if (!editor || !prepared.result.ok) return
       const current = fileRef.current
@@ -125,14 +125,23 @@ export function EditorScreen({
       editor.commitSave(prepared)
       onFileChange(next)
       const count = prepared.result.patches.length
-      setToast({
-        title: '保存しました',
-        body:
-          count === 0
-            ? '変更はありません。元のファイルと同じ内容で保存しました。'
-            : `変更 ${count}箇所。それ以外の部分は元のファイルと一致しています。`,
+      const body =
+        count === 0
+          ? '変更はありません。元のファイルと同じ内容で保存しました。'
+          : `変更 ${count}箇所。それ以外の部分は元のファイルと一致しています。`
+      setToast({ title: '保存しました', body })
+      // The history is recorded after the save, without holding the editor: the file is already
+      // written, so a failure here only adds a note to the toast.
+      afterSave({
+        before: current,
+        after: next,
+        changes: count,
+        asNew: asNew || !current.handle,
+        ...(onDisk ? { onDisk } : {}),
+      }).catch((error: unknown) => {
+        console.error('Mend: could not record the save in the history', error)
+        setToast({ title: '保存しました', body: `${body}履歴には残せませんでした。` })
       })
-      await afterSave(current.source, source, { name: next.name })
     },
     [adapter, afterSave, onFileChange],
   )
@@ -581,7 +590,16 @@ export function EditorScreen({
               kind: 'danger',
               onClick: () => {
                 setModal(null)
-                void runSave(() => write(modal.prepared, false))
+                void runSave(async () => {
+                  // The outside change is about to be lost: the history keeps it first.
+                  const onDisk = await adapter
+                    .readBytes(fileRef.current)
+                    .catch((error: unknown) => {
+                      console.error('Mend: could not read the file before overwriting it', error)
+                      return undefined
+                    })
+                  await write(modal.prepared, false, onDisk)
+                })
               },
             },
           ]}
