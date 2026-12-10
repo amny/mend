@@ -1,0 +1,20 @@
+{
+  "name": "@mend/history",
+  "version": "0.4.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "test": "vitest run --passWithNoTests",
+    "test:watch": "vitest",
+    "typecheck": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "isomorphic-git": "1.45.6"
+  },
+  "devDependencies": {
+    "vitest": "5.1.1"
+  }
+}
