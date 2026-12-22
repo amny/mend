@@ -23,7 +23,8 @@ AIが出力したHTMLを、独自形式に変換せずそのまま編集する�
 ```
 packages/core     解析、文字位置の対応表、パッチ生成・適用、保存前検証（DOM非依存・Vitest）
 packages/editor   iframe表示、構造ガード、IME、Undo/Redo、変更一覧（PlaywrightでE2E）
-apps/web          React の画面、File System Access API の FileAdapter
+packages/history  保存の履歴（isomorphic-git。fs は外から渡す）、版どうしの差分（DOM非依存・Vitest）
+apps/web          React の画面、File System Access API の FileAdapter、OPFS への履歴の保存
 fixtures/         テスト用HTML（バイト列そのものが仕様。手で整形・保存しない）
 spikes/           技術検証（ワークスペース外）
 ```
@@ -37,7 +38,7 @@ pnpm test:e2e          # packages/editor と apps/web の E2E（インストー�
 pnpm typecheck
 pnpm lint
 pnpm dev               # apps/web の開発サーバー
-VITE_MEND_TEST_HOOKS=1 pnpm dev  # テスト用フック（window.__mendTestHooks、AC-08）を有効にする。本番ビルドでは付けない
+VITE_MEND_TEST_HOOKS=1 pnpm dev  # テスト用フック（window.__mendTestHooks、AC-08）を有効にする。履歴IDの対応表もメモリ上になる（再読み込みで履歴とのつながりが切れる）。本番ビルドでは付けない
 pnpm fixtures:generate # fixtures/ を生成し直す（バイト列が変わるので注意）
 pnpm fixtures:check    # fixtures/ の性質（CRLF、BOM など）を確認
 ```
