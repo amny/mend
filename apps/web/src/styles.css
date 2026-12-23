@@ -264,6 +264,14 @@ kbd {
   margin: 0 10px;
   background: var(--border);
 }
+/* Takes the free space; its base size is 0, so a long name never pushes the buttons out or to another row. */
+.topbar-title {
+  display: flex;
+  flex: 1 1 0;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
 .file-name {
   min-width: 0;
   overflow: hidden;
@@ -285,9 +293,6 @@ kbd {
   content: '●';
   margin-right: 4px;
   color: #e0a400;
-}
-.topbar-spacer {
-  flex: 1;
 }
 .segmented {
   display: inline-flex;
@@ -319,7 +324,7 @@ kbd {
   gap: 2px;
 }
 .format-toolbar .icon-button[aria-pressed='true'],
-.topbar > .icon-button[aria-pressed='true'] {
+.topbar-tools > .icon-button[aria-pressed='true'] {
   background: var(--accent-soft);
   color: var(--accent-strong);
 }
@@ -329,30 +334,20 @@ kbd {
   margin-left: 6px;
 }
 
-/* Narrow windows: the block buttons (Phase 3) made the top bar wider; keep the file name visible down to 1024px. */
-@media (max-width: 1279px) {
+/* One row in wide windows; the editing tools move to a second row where they would squeeze the file name. */
+.topbar-tools {
+  display: contents;
+}
+@media (max-width: 1439px) {
   .topbar {
-    gap: 4px;
-    padding: 10px 14px;
+    flex-wrap: wrap;
   }
-  .topbar-divider {
-    margin: 0 5px;
-  }
-  .segmented {
-    margin-right: 4px;
-  }
-  .segmented button {
-    padding: 0 10px;
-  }
-  .topbar .button {
-    margin-left: 4px;
-  }
-  .topbar .button kbd,
-  .dirty-badge-label {
-    display: none;
-  }
-  .file-name {
-    min-width: 60px;
+  .topbar-tools {
+    display: flex;
+    flex: 0 0 100%;
+    align-items: center;
+    gap: 6px;
+    order: 1;
   }
 }
 .icon-button {
@@ -626,21 +621,17 @@ kbd {
   align-self: flex-end;
 }
 
-/* Table bar (Phase 4): floats over the bottom of the editing view while the caret is in a table. */
+/* Table bar (Phase 4): a row under the editing view while the caret is in a table, so it never covers the page. */
 .tablebar {
-  position: absolute;
-  bottom: 16px;
-  left: 50%;
-  z-index: 2;
   display: flex;
+  flex-shrink: 0;
+  flex-wrap: wrap;
   align-items: center;
+  justify-content: center;
   gap: 8px;
-  padding: 6px 8px 6px 12px;
-  transform: translateX(-50%);
-  border: 1px solid var(--border);
-  border-radius: 10px;
+  padding: 6px 12px;
+  border-top: 1px solid var(--border);
   background: var(--surface);
-  box-shadow: 0 6px 20px rgb(0 0 0 / 0.12);
   white-space: nowrap;
 }
 .tablebar-place {
@@ -811,10 +802,11 @@ kbd {
   border-top: 1px solid var(--border);
   background: #f7f8f8;
 }
+/* Over the page only: above the table bar, and left of the attribute or history panel. */
 .toast {
   position: fixed;
   right: 24px;
-  bottom: 48px;
+  bottom: 96px;
   z-index: 10;
   display: flex;
   gap: 12px;
@@ -824,6 +816,14 @@ kbd {
   background: var(--dark);
   color: #ffffff;
   box-shadow: 0 12px 32px rgb(0 0 0 / 0.25);
+}
+.workspace-with-panel ~ .toast {
+  right: 304px;
+}
+@media (max-width: 1279px) {
+  .workspace-with-panel ~ .toast {
+    right: 264px;
+  }
 }
 .toast-icon {
   color: #7fd6cd;

@@ -1,4 +1,4 @@
-// Table bar (Phase 4, E-11): row and column operations on the cell around the caret, shown over the editing view
+// Table bar (Phase 4, E-11): row and column operations on the cell around the caret, shown under the editing view
 // only while the caret is in a table whose rows and columns can be edited.
 import type { ReactElement } from 'react'
 import type { TableAction, TableState } from '@mend/editor'

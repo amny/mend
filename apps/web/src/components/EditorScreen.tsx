@@ -501,14 +501,16 @@ export function EditorScreen({
           <span>Mend</span>
         </button>
         <span className="topbar-divider" />
-        <span className="file-name">{file.name}</span>
-        {dirty && (
-          <span className="dirty-badge" title={`未保存の変更 ${changes.length}件`}>
-            <span className="dirty-badge-label">未保存の変更 </span>
-            {changes.length}件
+        <div className="topbar-title">
+          <span className="file-name" title={file.name}>
+            {file.name}
           </span>
-        )}
-        <div className="topbar-spacer" />
+          {dirty && (
+            <span className="dirty-badge" title={`未保存の変更 ${changes.length}件`}>
+              未保存の変更 {changes.length}件
+            </span>
+          )}
+        </div>
         <div className="segmented" role="tablist" aria-label="表示の切り替え">
           {(['edit', 'preview', 'history'] as const).map((m) => (
             <button
@@ -523,58 +525,60 @@ export function EditorScreen({
             </button>
           ))}
         </div>
-        <FormatToolbar
-          formatting={state?.formatting ?? { canWrap: false, active: {} }}
-          disabled={!state || readOnly !== null || mode !== 'edit'}
-          onToggle={toggleFormat}
-        />
-        <span className="topbar-divider" />
-        <BlockToolbar
-          block={state?.block ?? NO_BLOCK}
-          disabled={!state || readOnly !== null || mode !== 'edit' || blockLocked}
-          onAction={blockAction}
-        />
-        <button
-          type="button"
-          className="icon-button"
-          aria-label="属性パネル"
-          title="属性パネル"
-          aria-pressed={panelOpen}
-          disabled={mode === 'history'}
-          onClick={() => setPanelOpen((open) => !open)}
-        >
-          <TagIcon />
-        </button>
-        <span className="topbar-divider" />
-        <button
-          type="button"
-          className="icon-button"
-          aria-label="元に戻す"
-          title="元に戻す (Ctrl+Z)"
-          disabled={!state?.canUndo || mode !== 'edit'}
-          onClick={() => editorRef.current?.undo()}
-        >
-          <UndoIcon />
-        </button>
-        <button
-          type="button"
-          className="icon-button"
-          aria-label="やり直す"
-          title="やり直す (Ctrl+Y)"
-          disabled={!state?.canRedo || mode !== 'edit'}
-          onClick={() => editorRef.current?.redo()}
-        >
-          <RedoIcon />
-        </button>
-        <button
-          type="button"
-          className="icon-button"
-          aria-label="検索"
-          title="検索 (Ctrl+F)"
-          onClick={openSearch}
-        >
-          <SearchIcon />
-        </button>
+        <div className="topbar-tools">
+          <FormatToolbar
+            formatting={state?.formatting ?? { canWrap: false, active: {} }}
+            disabled={!state || readOnly !== null || mode !== 'edit'}
+            onToggle={toggleFormat}
+          />
+          <span className="topbar-divider" />
+          <BlockToolbar
+            block={state?.block ?? NO_BLOCK}
+            disabled={!state || readOnly !== null || mode !== 'edit' || blockLocked}
+            onAction={blockAction}
+          />
+          <button
+            type="button"
+            className="icon-button"
+            aria-label="属性パネル"
+            title="属性パネル"
+            aria-pressed={panelOpen}
+            disabled={mode === 'history'}
+            onClick={() => setPanelOpen((open) => !open)}
+          >
+            <TagIcon />
+          </button>
+          <span className="topbar-divider" />
+          <button
+            type="button"
+            className="icon-button"
+            aria-label="元に戻す"
+            title="元に戻す (Ctrl+Z)"
+            disabled={!state?.canUndo || mode !== 'edit'}
+            onClick={() => editorRef.current?.undo()}
+          >
+            <UndoIcon />
+          </button>
+          <button
+            type="button"
+            className="icon-button"
+            aria-label="やり直す"
+            title="やり直す (Ctrl+Y)"
+            disabled={!state?.canRedo || mode !== 'edit'}
+            onClick={() => editorRef.current?.redo()}
+          >
+            <RedoIcon />
+          </button>
+          <button
+            type="button"
+            className="icon-button"
+            aria-label="検索"
+            title="検索 (Ctrl+F)"
+            onClick={openSearch}
+          >
+            <SearchIcon />
+          </button>
+        </div>
         <button
           type="button"
           className="button button-secondary"
@@ -632,9 +636,6 @@ export function EditorScreen({
               }}
             />
           )}
-          {mode === 'edit' && state && readOnly === null && state.table.row >= 0 && (
-            <TableBar table={state.table} disabled={blockLocked} onAction={tableAction} />
-          )}
           <div className="view" hidden={mode !== 'edit'} ref={editorHost} />
           <div className="view" hidden={mode !== 'preview'}>
             {previewError && (
@@ -655,6 +656,9 @@ export function EditorScreen({
               active={mode === 'history'}
             />
           </div>
+          {mode === 'edit' && state && readOnly === null && state.table.row >= 0 && (
+            <TableBar table={state.table} disabled={blockLocked} onAction={tableAction} />
+          )}
         </main>
         {mode === 'history' && (
           <VersionList
