@@ -38,6 +38,7 @@ import { AttributePanel } from './AttributePanel'
 import { BlockPath, BlockToolbar } from './BlockToolbar'
 import { ChangeList } from './ChangeList'
 import { Dialog, Toast } from './Dialog'
+import { DiffView } from './DiffView'
 import { FormatToolbar } from './FormatToolbar'
 import { useVersions, VersionList, VersionView } from './HistoryView'
 import { Logo, RedoIcon, RefreshIcon, SearchIcon, TagIcon, UndoIcon, WarningIcon } from './Icons'
@@ -65,9 +66,28 @@ export interface ToastMessage {
   readonly body: string
 }
 
-type Mode = 'edit' | 'preview' | 'history'
+type Mode = 'edit' | 'preview' | 'diff' | 'history'
 
-const MODE_LABELS: Record<Mode, string> = { edit: '編集', preview: 'プレビュー', history: '履歴' }
+const MODES: readonly Mode[] = ['edit', 'preview', 'diff', 'history']
+
+const MODE_LABELS: Record<Mode, string> = {
+  edit: '編集',
+  preview: 'プレビュー',
+  diff: '差分',
+  history: '履歴',
+}
+
+const MODE_STATUS: Record<Mode, string> = {
+  edit: '編集モード：スクリプト無効',
+  preview: 'プレビュー：スクリプト有効',
+  diff: '差分：保存すると書き込まれる内容',
+  history: '履歴：保存した版を表示中',
+}
+
+/** What a save would write now, or why it would be refused. */
+type PendingSave =
+  | { readonly kind: 'ready'; readonly source: string }
+  | { readonly kind: 'refused'; readonly reason: string }
 
 interface RestorePlan {
   readonly version: Version
@@ -121,7 +141,7 @@ export function EditorScreen({
   const [state, setState] = useState<EditorState | null>(null)
   const [loadError, setLoadError] = useState<Message | null>(null)
   const [mode, setMode] = useState<Mode>('edit')
-  const [previewError, setPreviewError] = useState<string | null>(null)
+  const [pending, setPending] = useState<PendingSave | null>(null)
   const [searchOpen, setSearchOpen] = useState(false)
   const [searchFocus, setSearchFocus] = useState(0)
   const [activeChange, setActiveChange] = useState<string | null>(null)
@@ -473,21 +493,30 @@ export function EditorScreen({
     )
   }
 
-  // --- Preview (V-02): the current patched source, never written anywhere ---
-  const showMode = (next: Mode): void => {
-    setMode(next)
-    if (next !== 'preview') return
+  // --- Preview (V-02) and diff (V-05): what a save would write now, never written from here ---
+  // Computed again on every change, so taking back a change or undoing updates the open tab.
+  const changeEntries = state?.changes
+  useEffect(() => {
+    if (mode !== 'preview' && mode !== 'diff') return
     const prepared = editorRef.current?.prepareSave()
     if (!prepared) return
-    if (prepared.result.ok) {
-      setPreviewError(null)
-      previewRef.current?.show(prepared.result.source)
-    } else {
-      setPreviewError(
-        saveErrorMessage(prepared.result.error).body.replace('ファイルは書き換えていません。', ''),
-      )
-    }
-  }
+    setPending(
+      prepared.result.ok
+        ? { kind: 'ready', source: prepared.result.source }
+        : {
+            kind: 'refused',
+            reason: saveErrorMessage(prepared.result.error).body.replace(
+              'ファイルは書き換えていません。',
+              '',
+            ),
+          },
+    )
+  }, [mode, changeEntries])
+
+  const pendingSource = pending?.kind === 'ready' ? pending.source : null
+  useEffect(() => {
+    if (mode === 'preview' && pendingSource !== null) previewRef.current?.show(pendingSource)
+  }, [mode, pendingSource])
 
   const readOnly = state?.readOnly ?? null
   const changes = state?.changes ?? []
@@ -512,14 +541,14 @@ export function EditorScreen({
           )}
         </div>
         <div className="segmented" role="tablist" aria-label="表示の切り替え">
-          {(['edit', 'preview', 'history'] as const).map((m) => (
+          {MODES.map((m) => (
             <button
               key={m}
               type="button"
               role="tab"
               aria-selected={mode === m}
               className={mode === m ? 'segmented-active' : ''}
-              onClick={() => showMode(m)}
+              onClick={() => setMode(m)}
             >
               {MODE_LABELS[m]}
             </button>
@@ -638,14 +667,32 @@ export function EditorScreen({
           )}
           <div className="view" hidden={mode !== 'edit'} ref={editorHost} />
           <div className="view" hidden={mode !== 'preview'}>
-            {previewError && (
+            {pending?.kind === 'refused' && (
               <div className="banner banner-warning" role="alert">
                 <WarningIcon />
-                プレビューを作れませんでした。{previewError}
+                プレビューを作れませんでした。{pending.reason}
               </div>
             )}
             <div className="preview-frame" ref={previewHost} />
           </div>
+          {mode === 'diff' && pending && (
+            <div className="view">
+              {pending.kind === 'refused' ? (
+                <div className="banner banner-warning" role="alert">
+                  <WarningIcon />
+                  今の変更は保存できません。{pending.reason}
+                </div>
+              ) : (
+                <div className="diff-scroll">
+                  <DiffView
+                    before={file.source}
+                    after={pending.source}
+                    emptyText="保存していない変更はありません。"
+                  />
+                </div>
+              )}
+            </div>
+          )}
           <div className="view" hidden={mode !== 'history'}>
             <VersionView
               history={history}
@@ -692,13 +739,7 @@ export function EditorScreen({
 
       <footer className="statusbar">
         <span className={`status-mode${readOnly ? ' status-readonly' : ''}`}>
-          {readOnly
-            ? '読み取り専用'
-            : mode === 'edit'
-              ? '編集モード：スクリプト無効'
-              : mode === 'preview'
-                ? 'プレビュー：スクリプト有効'
-                : '履歴：保存した版を表示中'}
+          {readOnly ? '読み取り専用' : MODE_STATUS[mode]}
         </span>
         <span>{encodingLabel(file.hasBom, file.source)}</span>
         {unmappable > 0 && <span>編集できないテキスト {unmappable}箇所</span>}

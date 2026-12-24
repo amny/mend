@@ -32,7 +32,7 @@ const innerHeight = (page: Page): Promise<number> =>
     .locator('html')
     .evaluate((el) => el.ownerDocument.defaultView?.innerHeight ?? 0)
 
-for (const width of [1024, 1280, 1439, 1440]) {
+for (const width of [1024, 1440, 1539, 1540]) {
   test(`the top bar shows the whole file name and every button at ${width}px`, async ({ page }) => {
     await page.setViewportSize({ width, height: 768 })
     const name = 'quarterly-report.html'

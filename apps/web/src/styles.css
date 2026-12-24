@@ -338,7 +338,7 @@ kbd {
 .topbar-tools {
   display: contents;
 }
-@media (max-width: 1439px) {
+@media (max-width: 1539px) {
   .topbar {
     flex-wrap: wrap;
   }
@@ -949,7 +949,7 @@ kbd {
   margin: 24px;
   color: var(--text-muted);
 }
-.history-diff {
+.diff-scroll {
   flex: 1;
   min-height: 0;
   overflow: auto;

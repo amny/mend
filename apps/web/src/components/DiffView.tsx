@@ -1,4 +1,4 @@
-// P5-3: the source diff between two versions, with line numbers on both sides.
+// The source diff between two versions (P5-3), or between the file and what a save would write (V-05), with line numbers on both sides.
 import { useMemo, type ReactElement, type ReactNode } from 'react'
 import { diffText, type DiffLine } from '@mend/history'
 import { excerptSegments, excerptText, type Piece } from '../lib/diffView'
@@ -6,6 +6,8 @@ import { excerptSegments, excerptText, type Piece } from '../lib/diffView'
 export interface DiffViewProps {
   readonly before: string
   readonly after: string
+  /** Shown when both sides are the same. */
+  readonly emptyText?: string
 }
 
 /** Lines drawn at most; a diff between very different versions stops there. */
@@ -41,10 +43,14 @@ function Row({ line }: { readonly line: DiffLine }): ReactElement {
   )
 }
 
-export function DiffView({ before, after }: DiffViewProps): ReactElement {
+export function DiffView({
+  before,
+  after,
+  emptyText = '違いはありません。',
+}: DiffViewProps): ReactElement {
   const hunks = useMemo(() => diffText(before, after), [before, after])
   if (hunks.length === 0) {
-    return <p className="diff-empty">違いはありません。</p>
+    return <p className="diff-empty">{emptyText}</p>
   }
   let budget = MAX_LINES
   const shown = hunks.flatMap((hunk) => {
