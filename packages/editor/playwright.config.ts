@@ -1,4 +1,8 @@
+import { fileURLToPath } from 'node:url'
 import { defineConfig } from '@playwright/test'
+
+// On macOS, Chrome is started through a script that keeps GoogleUpdater from blocking the exit.
+const chromeScript = fileURLToPath(new URL('../../scripts/chrome-for-e2e.sh', import.meta.url))
 
 export default defineConfig({
   testDir: 'e2e',
@@ -9,6 +13,7 @@ export default defineConfig({
     baseURL: 'http://localhost:5174/',
     // Chrome/Edge are the only targets (requirements 2). Uses the installed Chrome.
     channel: 'chrome',
+    launchOptions: process.platform === 'darwin' ? { executablePath: chromeScript } : {},
     headless: true,
   },
   webServer: {
