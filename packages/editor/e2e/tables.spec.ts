@@ -172,6 +172,45 @@ test('undo, redo, the change list, taking one back on its own, and the lock', as
   expect(bytes.equals(fixtureBytes(FIXTURE))).toBe(true)
 })
 
+test('AC-20: undoing attributes, table operations, typing and block operations saves the original', async ({
+  page,
+}) => {
+  // The fixture has no block outside its tables, so one is added for the block operation.
+  const source = original().replace('<body>', '<body>\n  <p id="note" class=\'x\'>注記の文章</p>')
+  await page.goto('/')
+  await page.evaluate((s) => window.mendTest.openSource(s), source)
+  const setClass = (value: string): Promise<boolean> =>
+    page.evaluate((v) => window.mendTest.editor().setAttribute('class', v), value)
+
+  await caret(page, '#note', '注記', 0)
+  await expect.poll(async () => (await state(page)).attributes.element).toBe('p.x')
+  expect(await setClass('y')).toBe(true)
+  await page.keyboard.type('新')
+  expect(await page.evaluate(() => window.mendTest.editor().blockAction('duplicate'))).toBe(true)
+  await caret(page, '#cell-a1', 'りんご', 1)
+  expect(await act(page, 'insertRow')).toBe(true)
+  await page.keyboard.type('X')
+  await expect.poll(async () => (await state(page)).attributes.element).toBe('td')
+  expect(await setClass('new')).toBe(true)
+  await caret(page, '#plain td.num', '100', 0)
+  expect(await act(page, 'moveColumnRight')).toBe(true)
+  await caret(page, '#implicit td', '四', 0)
+  expect(await act(page, 'deleteRow')).toBe(true)
+  await expect(frame(page).locator('p.y')).toHaveText(['新注記の文章', '新注記の文章'])
+  await expect(frame(page).locator('#plain td.new')).toHaveText('X')
+  await expect(frame(page).locator('#row-a td')).toHaveText(['りんご', '赤い', '100'])
+  await expect(frame(page).locator('#implicit tr')).toHaveCount(1)
+
+  for (let i = 0; i < 20 && (await state(page)).canUndo; i++) {
+    await page.keyboard.press('ControlOrMeta+z')
+  }
+  expect((await state(page)).canUndo).toBe(false)
+  expect((await state(page)).changes).toEqual([])
+  const saved = await saveOk(page)
+  expect(saved.source).toBe(source)
+  expect(saved.bytes.equals(Buffer.from(source, 'utf8'))).toBe(true)
+})
+
 test('deleting a row; the attributes of a new cell can be edited', async ({ page }) => {
   await open(page, FIXTURE)
   await caret(page, '#plain td', 'みかん', 0)

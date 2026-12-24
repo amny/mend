@@ -45,7 +45,7 @@ test.beforeEach(async ({ page }) => {
   })
 })
 
-test('the first save records the file as opened, then the save, byte for byte', async ({
+test('AC-21: the first save records the file as opened, then the save, byte for byte', async ({
   page,
 }) => {
   await openFixture(page, 'bom.html')
@@ -63,7 +63,7 @@ test('the first save records the file as opened, then the save, byte for byte', 
   expect(await kinds(page, 'bom.html')).toEqual(['save:1', 'opened:null'])
 })
 
-test('a change made outside Mend is recorded before the overwrite', async ({ page }) => {
+test('AC-21: a change made outside Mend is recorded before the overwrite', async ({ page }) => {
   await openFixture(page, 'basic.html')
   await editLead(page, 'A')
   await save(page)
@@ -108,7 +108,7 @@ test('save as starts the history of the new file', async ({ page }) => {
   await expect.poll(() => kinds(page, 'copy.html')).toEqual(['save:1', 'save:1'])
 })
 
-test('a failure to record the history keeps the save and says so', async ({ page }) => {
+test('AC-23: a failure to record the history keeps the save and says so', async ({ page }) => {
   const errors: string[] = []
   page.on('console', (m) => {
     if (m.type() === 'error') errors.push(m.text())

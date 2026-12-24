@@ -133,6 +133,17 @@ test.describe('new <br> line breaks', () => {
     expect((await saveOk(page)).bytes.equals(fixtureBytes('basic.html'))).toBe(true)
   })
 
+  test('AC-12: a line break taken back with Backspace saves the original bytes', async ({
+    page,
+  }) => {
+    await open(page, 'basic.html')
+    await caret(page, 'p.lead', '月次で', 2)
+    await page.keyboard.press('Shift+Enter')
+    expect((await state(page)).changes).toHaveLength(1)
+    await page.keyboard.press('Backspace')
+    expect((await saveOk(page)).bytes.equals(fixtureBytes('basic.html'))).toBe(true)
+  })
+
   test('Delete at the end of a line joins it with the next', async ({ page }) => {
     await open(page, 'basic.html')
     await caret(page, 'p.lead', '月次で', 2)

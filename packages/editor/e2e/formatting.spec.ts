@@ -67,6 +67,30 @@ test('the same shortcut removes the new element again, and undo/redo step throug
   expect(bytes.equals(fixtureBytes(FIXTURE))).toBe(true)
 })
 
+test('AC-13: formatting taken off with the same shortcut saves the original bytes', async ({
+  page,
+}) => {
+  await open(page, FIXTURE)
+  for (const [key, tag] of [
+    ['b', 'strong'],
+    ['i', 'em'],
+    ['e', 'code'],
+  ] as const) {
+    await caret(page, '#plain', '普通の', 0, 3)
+    await page.keyboard.press(`ControlOrMeta+${key}`)
+    expect(await innerHtml(page, '#plain')).toBe(`装飾のない<${tag}>普通の</${tag}>段落です。`)
+    await page.keyboard.press(`ControlOrMeta+${key}`)
+    expect((await state(page)).changes).toEqual([])
+  }
+  await caret(page, '#plain', '普通の', 0, 3)
+  expect(await toggle(page, 'a', '#x')).toBe(true)
+  expect(await innerHtml(page, '#plain')).toBe('装飾のない<a href="#x">普通の</a>段落です。')
+  expect(await toggle(page, 'a')).toBe(true)
+  expect((await state(page)).changes).toEqual([])
+  const { bytes } = await saveOk(page)
+  expect(bytes.equals(fixtureBytes(FIXTURE))).toBe(true)
+})
+
 test('typing inside and next to a new element keeps the structure', async ({ page }) => {
   await open(page, FIXTURE)
   await caret(page, '#plain', '普通の', 0, 3)

@@ -86,6 +86,8 @@ test('AC-16: an operation a later one uses cannot be taken back; the others can'
   await list.getByRole('button', { name: 'この変更を戻す', exact: true }).first().click()
   const dialog = page.getByRole('dialog', { name: 'この変更は戻せません' })
   await expect(dialog).toBeVisible()
+  await expect(dialog).toContainText('後から行った操作')
+  await expect(dialog).toContainText('先にそちらを戻してください')
   await dialog.getByRole('button', { name: '閉じる' }).click()
   await expect(list.locator('.change-badge')).toHaveText(['複製', '下へ移動'])
   // Taking back the move first, then the copy.

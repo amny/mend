@@ -285,6 +285,41 @@ test('formatting inside a moved block, then the move is taken back', async ({ pa
   expect(source).toBe(original().replace('<p>段落一。</p>', '<p><strong>段落</strong>一。</p>'))
 })
 
+test('AC-17: undoing block operations, typing, a <br> and formatting saves the original bytes', async ({
+  page,
+}) => {
+  await open(page, FIXTURE)
+  const before = await structure(page)
+  await caret(page, '#list li', '一つ目', 1)
+  expect(await act(page, 'duplicate')).toBe(true)
+  // In the copy: typing and a new <br>.
+  await selectIn(page, '#list li', 1, 3)
+  await page.keyboard.type('新')
+  await page.keyboard.press('Shift+Enter')
+  await caret(page, '#sec p', '段落一', 1)
+  expect(await act(page, 'moveDown')).toBe(true)
+  // In the moved block: formatting.
+  await selectIn(page, '#sec p', 1, 0, 2)
+  await page.keyboard.press('ControlOrMeta+b')
+  await caret(page, '#sec h2', '見出し', 3)
+  await page.keyboard.type('X')
+  await caret(page, '#list li', '三つ目', 1)
+  expect(await act(page, 'delete')).toBe(true)
+  expect(await frame(page).locator('#list li').nth(1).innerHTML()).toBe('一つ目新<br>の項目')
+  expect(await frame(page).locator('#sec p').nth(1).innerHTML()).toBe('<strong>段落</strong>一。')
+  expect(await listTexts(page, '#sec h2')).toEqual(['見出しX'])
+  expect(await listTexts(page, '#list li')).toHaveLength(3)
+
+  for (let i = 0; i < 20 && (await state(page)).canUndo; i++) {
+    await page.keyboard.press('ControlOrMeta+z')
+  }
+  expect((await state(page)).canUndo).toBe(false)
+  expect((await state(page)).changes).toEqual([])
+  expect(await structure(page)).toBe(before)
+  const { bytes } = await saveOk(page)
+  expect(bytes.equals(fixtureBytes(FIXTURE))).toBe(true)
+})
+
 test('CRLF and tabs: a copy taken back from the change list gives the original bytes', async ({
   page,
 }) => {
