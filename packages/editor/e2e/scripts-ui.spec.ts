@@ -59,9 +59,9 @@ test('hovering editable text shows a frame and the element name in the parent pa
     .hover({ position: { x: 20, y: 8 } })
   await expect(overlay).toBeVisible()
   await expect(overlay).toHaveText('p.lead')
-  // The body margin has no editable text.
+  // The body margin has no editable text (the box of <body> itself starts at the heading).
   await frame(page)
-    .locator('body')
+    .locator('html')
     .hover({ position: { x: 5, y: 5 } })
   await expect(overlay).toBeHidden()
 })
