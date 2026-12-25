@@ -43,6 +43,8 @@ pnpm fixtures:generate # fixtures/ を生成し直す（バイト列が変わる
 pnpm fixtures:check    # fixtures/ の性質（CRLF、BOM など）を確認
 ```
 
+PR と `main` へのプッシュでは、GitHub Actions（`.github/workflows/ci.yml`、Ubuntu）が整形・Lint・型・fixtures・ユニットテスト・ビルド・E2E を確認する。E2E の失敗の記録（トレース）は実行結果の Artifacts に7日間残る。
+
 ## fixtures の扱い
 
 - `fixtures/` は `scripts/generate-fixtures.ts` から生成する。直接編集せず、生成スクリプトを直して再生成する。

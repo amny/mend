@@ -8,6 +8,7 @@ export default defineConfig({
   testDir: 'e2e',
   timeout: 30_000,
   fullyParallel: true,
+  forbidOnly: Boolean(process.env.CI),
   reporter: 'list',
   use: {
     baseURL: 'http://localhost:5174/',
@@ -15,6 +16,8 @@ export default defineConfig({
     channel: 'chrome',
     launchOptions: process.platform === 'darwin' ? { executablePath: chromeScript } : {},
     headless: true,
+    // CI uploads the traces of failed tests.
+    trace: process.env.CI ? 'retain-on-failure' : 'off',
   },
   webServer: {
     command: 'pnpm exec vite --config harness/vite.config.ts',

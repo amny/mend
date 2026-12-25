@@ -10,6 +10,7 @@ export default defineConfig({
   testDir: 'e2e',
   timeout: 30_000,
   fullyParallel: true,
+  forbidOnly: Boolean(process.env.CI),
   reporter: 'list',
   use: {
     baseURL: `http://localhost:${PORT}/`,
@@ -17,6 +18,8 @@ export default defineConfig({
     channel: 'chrome',
     launchOptions: process.platform === 'darwin' ? { executablePath: chromeScript } : {},
     headless: true,
+    // CI uploads the traces of failed tests.
+    trace: process.env.CI ? 'retain-on-failure' : 'off',
   },
   webServer: {
     // The test hooks (window.__mendTestHooks, AC-08) are compiled in only with this flag.
