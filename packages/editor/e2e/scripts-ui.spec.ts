@@ -59,11 +59,31 @@ test('hovering editable text shows a frame and the element name in the parent pa
     .hover({ position: { x: 20, y: 8 } })
   await expect(overlay).toBeVisible()
   await expect(overlay).toHaveText('p.lead')
-  // The body margin has no editable text.
+  // The body margin has no editable text (the box of <body> itself starts at the heading).
   await frame(page)
-    .locator('body')
+    .locator('html')
     .hover({ position: { x: 5, y: 5 } })
   await expect(overlay).toBeHidden()
+})
+
+test('the element name shows only after the mouse rests, and typing hides it (V-04)', async ({
+  page,
+}) => {
+  await open(page, 'basic.html')
+  const overlay = page.locator('[data-mend-overlay="hover"]')
+  const label = overlay.locator('div')
+  const lead = frame(page).locator('p.lead')
+  await lead.hover({ position: { x: 20, y: 8 } })
+  await expect(overlay).toBeVisible()
+  expect(await label.isVisible()).toBe(false)
+  await expect(label).toBeVisible()
+  await lead.click({ position: { x: 20, y: 8 } })
+  await expect(label).toBeVisible()
+  await page.keyboard.type('x')
+  await expect(label).toBeHidden()
+  await expect(overlay).toBeVisible()
+  // The frame of the chosen block has no label: the status bar names it.
+  await expect(page.locator('[data-mend-overlay="block"]')).toHaveText('')
 })
 
 test('search finds matches across the document and steps through them (E-05)', async ({ page }) => {

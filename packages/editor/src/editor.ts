@@ -304,6 +304,10 @@ export interface MendEditor {
 type FrameWindow = Window & typeof globalThis
 
 const NBSP = String.fromCodePoint(0xa0)
+/** How long the mouse rests before the element name shows: the label covers the line above. */
+const HOVER_LABEL_DELAY_MS = 500
+/** Space left under the caret when the view scrolls to keep it visible. */
+const CARET_MARGIN_PX = 8
 const HIGHLIGHT_CHANGED = 'mend-changed'
 const HIGHLIGHT_SEARCH = 'mend-search'
 const HIGHLIGHT_SEARCH_CURRENT = 'mend-search-current'
@@ -2354,9 +2358,22 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
     emit(false)
   }
 
+  // The host shows and hides the table bar by EditorState.table, which resizes the view. While the mouse button is
+  // down that would move the page under the pointer and turn a click into a selection, so the table waits for mouseup.
+  let heldTable: TableState | null = null
+  const onPressStart = (e: MouseEvent): void => {
+    if (e.button === 0) heldTable = state.table
+  }
+  const onPressEnd = (): void => {
+    if (heldTable === null) return
+    heldTable = null
+    emit(false)
+  }
+
   const onMouseMove = (e: MouseEvent): void => {
+    if ((e.buttons & 1) === 0) onPressEnd()
     const el = hoverTarget(e.clientX, e.clientY)
-    if (el) overlay.show(el.getBoundingClientRect(), elementLabel(el))
+    if (el) overlay.show(el.getBoundingClientRect(), elementLabel(el), HOVER_LABEL_DELAY_MS)
     else overlay.hide()
   }
 
@@ -2671,7 +2688,7 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
       formatting: formattingInfo(),
       selection: selectionInfo(around),
       block: blockInfo(around),
-      table: tableInfo(),
+      table: heldTable ?? tableInfo(),
       attributes: attributesInfo(around),
     }
     updateHighlights(changes)
@@ -2685,6 +2702,20 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
     overlay.hide()
     blockFrame.hide()
     console.warn(`Mend: editing disabled (${reason.code}): ${reason.detail}`)
+  }
+
+  /** Scrolls the caret back into view when the view got shorter and its bottom edge passed the caret. */
+  const keepCaretInView = (before: number, after: number): void => {
+    const sel = selection()
+    const focus = sel?.focusNode
+    if (!sel || !focus || after >= before) return
+    const range = doc.createRange()
+    range.setStart(focus, sel.focusOffset)
+    // A caret in an empty element has no rectangle of its own.
+    const element = focus.nodeType === Node.ELEMENT_NODE ? (focus as Element) : focus.parentElement
+    const rect = range.getClientRects()[0] ?? element?.getBoundingClientRect()
+    if (!rect || rect.bottom > before || rect.bottom <= after) return
+    win.scrollBy({ top: rect.bottom - after + CARET_MARGIN_PX, behavior: 'instant' })
   }
 
   /** Observer, event listeners and the highlight style sheet for the current document. */
@@ -2704,17 +2735,30 @@ export async function createEditor(options: EditorOptions): Promise<MendEditor> 
     on('dragover', preventDefault)
     on('drop', preventDefault)
     on('mousedown', onMouseDown)
+    heldTable = null
+    on('mousedown', onPressStart, false)
+    on('mouseup', onPressEnd, false)
     on('mousemove', onMouseMove, false)
+    on('keydown', () => overlay.hideLabel(), false)
     on('mouseleave', () => overlay.hide(), false)
     targetWin.addEventListener('scroll', overlay.hide)
     docCleanups.push(() => targetWin.removeEventListener('scroll', overlay.hide))
     // The block frame follows the block (passive: drawn in the parent page, nothing in the iframe changes).
     const follow = (): void => updateBlockFrame()
+    let viewHeight = targetWin.innerHeight
+    const onResize = (): void => {
+      // 0 while another tab of the app hides the view.
+      if (targetWin.innerHeight > 0) {
+        keepCaretInView(viewHeight, targetWin.innerHeight)
+        viewHeight = targetWin.innerHeight
+      }
+      follow()
+    }
     targetWin.addEventListener('scroll', follow, { passive: true })
-    targetWin.addEventListener('resize', follow)
+    targetWin.addEventListener('resize', onResize)
     docCleanups.push(() => {
       targetWin.removeEventListener('scroll', follow)
-      targetWin.removeEventListener('resize', follow)
+      targetWin.removeEventListener('resize', onResize)
     })
     const sheet = new targetWin.CSSStyleSheet()
     sheet.replaceSync(HIGHLIGHT_CSS)

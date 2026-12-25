@@ -96,7 +96,7 @@ test('the history lists the versions; a version shows as a preview and as a diff
   )
 })
 
-test('restoring a version writes its bytes back and opens it', async ({ page }) => {
+test('AC-22: restoring a version writes its bytes back and opens it', async ({ page }) => {
   await twoSaves(page)
   await openHistory(page, 3)
   // The latest version has nothing to restore.
@@ -125,7 +125,7 @@ test('restoring a version writes its bytes back and opens it', async ({ page }) 
   expect(await readText(page, NAME)).toBe(fixtureSource(NAME).replace('月次で', '月次Cで'))
 })
 
-test('unsaved changes block restoring', async ({ page }) => {
+test('AC-22: unsaved changes block restoring', async ({ page }) => {
   await twoSaves(page)
   await editLead(page, 'X')
   await openHistory(page, 3)
@@ -134,7 +134,9 @@ test('unsaved changes block restoring', async ({ page }) => {
   await expect(versions(page).nth(1)).toContainText('未保存の変更があります')
 })
 
-test('restoring over an outside change keeps that change in the history', async ({ page }) => {
+test('AC-22: restoring over an outside change keeps that change in the history', async ({
+  page,
+}) => {
   await twoSaves(page)
   const outside = fixtureSource(NAME).replace('受注', '発注')
   await page.evaluate(

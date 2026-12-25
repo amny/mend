@@ -294,7 +294,7 @@ export function VersionView({
       )}
       <div className="preview-frame" hidden={!version || tab !== 'preview'} ref={previewHost} />
       {version && tab === 'diff' && (
-        <div className="history-diff">
+        <div className="diff-scroll">
           {typeof diffSides === 'string' ? (
             diffSides && <p className="diff-empty">{diffSides}</p>
           ) : (
